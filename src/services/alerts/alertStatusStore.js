@@ -1,6 +1,11 @@
 const db = require("../../database/db");
 
-async function transitionAlerts(alertIds, expectedStatus, newStatus, { userId = null, reason } = {}) {
+async function transitionAlerts(
+  alertIds,
+  expectedStatus,
+  newStatus,
+  { userId = null, reason, revertDo = false } = {},
+) {
   const eventType = newStatus === "active" ? "unignored" : newStatus;
   return db.query(
     `WITH changed AS (
@@ -21,7 +26,10 @@ async function transitionAlerts(alertIds, expectedStatus, newStatus, { userId = 
               ) || ?::jsonb,
               ?
        FROM changed
-       RETURNING alert_id
+       RETURNING id, alert_id
+     ), jobs AS (
+       INSERT INTO alert_action_jobs (alert_event_id, action)
+       SELECT id, 'resolve_do' FROM events WHERE ?::boolean
      )
      SELECT changed.*, u.username AS ignored_by_username
      FROM changed
@@ -29,7 +37,7 @@ async function transitionAlerts(alertIds, expectedStatus, newStatus, { userId = 
      LEFT JOIN users u ON changed.ignored_by = u.id`,
     [
       newStatus, userId, alertIds, expectedStatus, eventType, expectedStatus,
-      JSON.stringify(reason ? { reason } : {}), userId,
+      JSON.stringify(reason ? { reason } : {}), userId, revertDo,
     ],
   );
 }
@@ -63,9 +71,9 @@ async function reopenAlert(id, userId = null) {
 
 async function closeAlertsForDailyRollover() {
   return db.transaction(async (query) => {
-    const [counts] = await query(
+    const closedAlerts = await query(
       `WITH targets AS (
-         SELECT id, status AS old_status
+         SELECT id, status AS old_status, rule_id
          FROM alerts
          WHERE status IN ('active', 'ignored')
          ORDER BY id
@@ -78,20 +86,31 @@ async function closeAlertsForDailyRollover() {
              updated_at = CURRENT_TIMESTAMP
          FROM targets t
          WHERE a.id = t.id AND a.status = t.old_status
-         RETURNING a.id, t.old_status
+         RETURNING a.*, t.old_status
        ), events AS (
          INSERT INTO alert_events (alert_id, event_type, old_status, new_status, payload)
          SELECT id, 'resolved', old_status, 'resolved',
                 jsonb_build_object('reason', CASE WHEN old_status = 'active'
                   THEN 'daily_rollover' ELSE 'daily_rollover_ignored' END)
          FROM closing
-         RETURNING old_status
+         RETURNING id, alert_id
+       ), jobs AS (
+         INSERT INTO alert_action_jobs (alert_event_id, action)
+         SELECT id, 'rollover_do' FROM events
        )
-       SELECT count(*) FILTER (WHERE old_status = 'active')::int AS active_count,
-              count(*) FILTER (WHERE old_status = 'ignored')::int AS ignored_count
-       FROM events`,
+       SELECT closing.*
+       FROM closing
+       JOIN events ON events.alert_id = closing.id
+       ORDER BY closing.id`,
     );
-    return { activeCount: counts.active_count, ignoredCount: counts.ignored_count };
+    const rows = closedAlerts || [];
+    let activeCount = 0;
+    let ignoredCount = 0;
+    for (const row of rows) {
+      if (row.old_status === "active") activeCount += 1;
+      else if (row.old_status === "ignored") ignoredCount += 1;
+    }
+    return { activeCount, ignoredCount, closedAlerts: rows };
   });
 }
 

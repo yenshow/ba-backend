@@ -23,4 +23,8 @@ function getAuditContext() {
   };
 }
 
-module.exports = { auditContext, getAuditContext };
+function runOutsideAuditContext(callback) {
+  return storage.exit(callback);
+}
+
+module.exports = { auditContext, getAuditContext, runOutsideAuditContext };

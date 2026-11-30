@@ -7,12 +7,8 @@ const db = require("../../database/db");
 const runtimeConfigService = require("../platform/runtimeConfigService");
 const { getCalendarDateKeyInTimeZone } = require("../../utils/alertRolloverTz");
 const websocketService = require("../websocket/websocketService");
-const alertLinkageService = require("./alertLinkageService");
-const alertAccessDoorLinkageService = require("./alertAccessDoorLinkageService");
-const alertSipRingLinkageService = require("./alertSipRingLinkageService");
-const alertElevatorCallLinkageService = require("./alertElevatorCallLinkageService");
-const { notifyNewAlertByEmail } = require("./alertEmailNotifier");
 const { buildAlertSelectQuery } = require("./alertQueryFragments");
+const { enqueueTriggerActions, wakeAlertActions } = require("./alertActionJobs");
 const { transitionAlerts, reopenAlert, closeAlertsForDailyRollover } = require("./alertStatusStore");
 const logger = require("../../utils/logger");
 const { getDeviceTypeName } = require("../../constants/deviceTypes");
@@ -216,146 +212,63 @@ function shouldUpgradeSeverity(currentSeverity, newSeverity) {
   return newOrder > currentOrder;
 }
 
-/**
- * 處理警報更新邏輯（提取重複代碼）
- * @param {Object} existingAlert - 現有警報
- * @param {string} severity - 新嚴重程度
- * @param {string} message - 新訊息
- * @param {string} actualSource - 來源類型
- * @param {number} source_id - 來源 ID
- * @param {string} alert_type - 警報類型
- * @returns {Promise<Object|null>} 更新後的警報，如果不需要更新則返回 null
- */
-async function handleAlertUpdate(
-  existingAlert,
-  severity,
-  message,
-  actualSource,
-  source_id,
-  alert_type,
-  origin = null,
-) {
-  const currentSeverity = existingAlert.severity;
-  const needsUpgrade = shouldUpgradeSeverity(currentSeverity, severity);
-  const messageChanged = existingAlert.message !== message;
-
-  if (!needsUpgrade && !messageChanged) {
-    // 不需要更新，直接返回現有警報
-    alertLogger.debug(
-      `[alertService] 警報已存在且未改變 | ID:${existingAlert.id} | ` +
-        `${actualSource}:${source_id} | 類型:${alert_type} | 嚴重程度:${currentSeverity}`,
+async function handleAlertUpdate(alertId, severity, message, ruleId, origin) {
+  const result = await db.transaction(async (query) => {
+    const [current] = await query(
+      "SELECT * FROM alerts WHERE id = ? AND status = 'active' FOR NO KEY UPDATE",
+      [alertId],
     );
-    return enrichAlert(existingAlert);
-  }
+    if (!current) return null;
 
-  // 需要更新
-  const updatedAlert = await updateAlertContent(
-    existingAlert.id,
-    severity,
-    message,
-  );
+    const upgraded = shouldUpgradeSeverity(current.severity, severity);
+    const sameSeverity = current.severity === severity;
+    const nextRuleId = upgraded || (sameSeverity && current.rule_id == null)
+      ? ruleId
+      : current.rule_id;
+    const ruleChanged = current.rule_id !== nextRuleId;
+    const nextMessage = upgraded || sameSeverity ? message : current.message;
+    if (!upgraded && !ruleChanged && current.message === nextMessage) {
+      return { alert: current, changed: false };
+    }
 
-  if (!updatedAlert) {
-    return null;
-  }
-
-  if (needsUpgrade) {
-    alertLogger.debug(
-      `[alertService] 🔄 警報已更新 | ID:${updatedAlert.id} | ${actualSource}:${source_id} | ` +
-        `類型:${alert_type} | 嚴重程度:${currentSeverity} -> ${severity}`,
+    const [alert] = await query(
+      `UPDATE alerts SET severity = ?::alert_severity, message = ?, rule_id = ?
+       WHERE id = ? RETURNING *`,
+      [upgraded ? severity : current.severity, nextMessage, nextRuleId, alertId],
     );
-  } else {
-    alertLogger.debug(
-      `[alertService] 🔄 警報數值已更新 | ID:${updatedAlert.id} | ${actualSource}:${source_id} | ` +
-        `類型:${alert_type} | 新 message: ${message}`,
-    );
-  }
-
-  const enrichedAlert = enrichAlert(updatedAlert);
-  await createAlertEvent(
-    updatedAlert.id,
-    "updated",
-    ALERT_STATUS.ACTIVE,
-    ALERT_STATUS.ACTIVE,
-    {
-      previous_severity: currentSeverity,
-      new_severity: severity,
-      message_changed: messageChanged,
+    const eventId = await recordAlertEvent(query, alert.id, "updated", "active", {
+      previous_severity: current.severity,
+      new_severity: alert.severity,
+      previous_rule_id: current.rule_id,
+      rule_id: alert.rule_id,
+      message_changed: current.message !== nextMessage,
       ...(origin ? { origin } : {}),
-    },
-    null,
-  );
+    });
+    const hasActions = ruleChanged && await enqueueTriggerActions(query, eventId, alert.rule_id);
+    return { alert, changed: true, ruleChanged, hasActions };
+  });
 
-  // 推送 WebSocket 事件：警報更新（severity 升級或數值更新）
-  websocketService.emitAlertUpdated(
-    enrichedAlert,
-    ALERT_STATUS.ACTIVE,
-    ALERT_STATUS.ACTIVE,
-  );
-
-  // 推送未解決警報數量
-  emitUnresolvedAlertCount();
-
-  return enrichedAlert;
-}
-
-/**
- * 更新警報的 severity 和 message
- * @param {number} alertId - 警報 ID
- * @param {string} severity - 新嚴重程度
- * @param {string} message - 新訊息
- * @returns {Promise<Object>} 更新後的警報
- */
-async function updateAlertContent(alertId, severity, message) {
-  const updateQuery = `
-    UPDATE alerts 
-    SET severity = ?::alert_severity,
-        message = ?,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ?
-    RETURNING *
-  `;
-
-  const result = await db.query(updateQuery, [severity, message, alertId]);
-  return result && result.length > 0 ? result[0] : null;
-}
-
-/**
- * 寫入警報事件流（失敗不阻斷主流程）
- * @param {number} alertId
- * @param {string} eventType
- * @param {string|null} oldStatus
- * @param {string|null} newStatus
- * @param {Object|null} payload
- * @param {number|null} actorUserId
- */
-async function createAlertEvent(
-  alertId,
-  eventType,
-  oldStatus = null,
-  newStatus = null,
-  payload = null,
-  actorUserId = null,
-) {
-  try {
-    await db.query(
-      `INSERT INTO alert_events (alert_id, event_type, old_status, new_status, payload, actor_user_id)
-       VALUES (?, ?, ?, ?, ?::jsonb, ?)`,
-      [
-        alertId,
-        eventType,
-        oldStatus,
-        newStatus,
-        payload ? JSON.stringify(payload) : null,
-        actorUserId,
-      ],
-    );
-  } catch (error) {
-    alertLogger.warn(`[alertService] 寫入 alert_events 失敗: ${error.message}`);
+  if (!result) return null;
+  const alert = enrichAlert(result.alert);
+  if (result.changed) {
+    websocketService.emitAlertUpdated(alert, ALERT_STATUS.ACTIVE, ALERT_STATUS.ACTIVE, {
+      ruleChanged: result.ruleChanged,
+    });
   }
+  if (result.hasActions) wakeAlertActions();
+  return alert;
 }
 
-// 警報系統來源（須與 initSchema `alert_source` enum 對齊）
+async function recordAlertEvent(query, alertId, eventType, oldStatus, payload) {
+  const [event] = await query(
+    `INSERT INTO alert_events (alert_id, event_type, old_status, new_status, payload)
+     VALUES (?, ?, ?::alert_status, 'active', ?::jsonb)
+     RETURNING id`,
+    [alertId, eventType, oldStatus, JSON.stringify(payload)],
+  );
+  return event.id;
+}
+
 const ALERT_SOURCES = {
   DEVICE: "device",
   ENVIRONMENT: "environment",
@@ -477,21 +390,26 @@ async function getAlerts(filters = {}) {
       start_date,
       end_date,
       time_field, // 篩選時間欄位：created_at | updated_at（預設 created_at，避免影響既有呼叫端）
-      updated_after, // 增量查詢：只獲取更新時間在此之後的警報
+      updated_after, // 舊版增量：只獲取更新時間在此之後的警報
+      after_id, // keyset：全量校準（搭配 status=active、orderBy=id）或增量第二鍵
+      after_updated_at, // keyset 增量：updated_at + id
       limit = 50,
       offset = 0,
       orderBy = "updated_at",
       order = "desc",
     } = filters;
 
-    const actualSource = source;
-    const actualSourceId = source_id;
-    const actualStatus = status;
     const timeFieldCol =
       time_field === "updated_at" ? "updated_at" : "created_at";
+    const afterIdNum =
+      after_id != null && after_id !== "" ? Number(after_id) : null;
+    const hasAfterId = Number.isFinite(afterIdNum) && afterIdNum >= 0;
+    const hasAfterUpdatedAt =
+      after_updated_at != null && String(after_updated_at).trim() !== "";
+    const keysetMode = hasAfterUpdatedAt || (hasAfterId && !updated_after);
 
-    let query = buildAlertSelectQuery("list") + ` WHERE 1=1`;
-    const params = [];
+    let where = " WHERE 1=1";
+    const filterParams = [];
 
     const excludeSourcesList = Array.isArray(exclude_sources)
       ? exclude_sources
@@ -500,41 +418,52 @@ async function getAlerts(filters = {}) {
         : [];
     if (excludeSourcesList.length > 0) {
       const placeholders = excludeSourcesList.map(() => "?").join(", ");
-      query += ` AND a.source NOT IN (${placeholders})`;
-      params.push(...excludeSourcesList);
+      where += ` AND a.source NOT IN (${placeholders})`;
+      filterParams.push(...excludeSourcesList);
     }
 
-    if (actualSource) {
-      query += " AND a.source = ?";
-      params.push(actualSource);
+    if (source) {
+      where += " AND a.source = ?";
+      filterParams.push(source);
     }
-    if (actualSourceId) {
-      query += " AND a.source_id = ?";
-      params.push(actualSourceId);
+    if (source_id) {
+      where += " AND a.source_id = ?";
+      filterParams.push(source_id);
     }
     if (alert_type) {
-      query += " AND a.alert_type = ?";
-      params.push(alert_type);
+      where += " AND a.alert_type = ?";
+      filterParams.push(alert_type);
     }
     if (severity) {
-      query += " AND a.severity = ?";
-      params.push(severity);
+      where += " AND a.severity = ?";
+      filterParams.push(severity);
     }
-    if (actualStatus) {
-      query += " AND a.status = ?";
-      params.push(actualStatus);
+    if (status) {
+      where += " AND a.status = ?";
+      filterParams.push(status);
     }
     if (start_date) {
-      query += ` AND a.${timeFieldCol} >= ?`;
-      params.push(start_date);
+      where += ` AND a.${timeFieldCol} >= ?`;
+      filterParams.push(start_date);
     }
     if (end_date) {
-      query += ` AND a.${timeFieldCol} <= ?`;
-      params.push(end_date);
+      where += ` AND a.${timeFieldCol} <= ?`;
+      filterParams.push(end_date);
     }
-    if (updated_after) {
+    let query = buildAlertSelectQuery("list", { includeCursor: hasAfterUpdatedAt }) + where;
+    const params = [...filterParams];
+    if (hasAfterUpdatedAt) {
+      // 增量 keyset：strictly after (updated_at, id)
+      const cursorId = hasAfterId ? afterIdNum : 0;
+      query +=
+        " AND (a.updated_at > ? OR (a.updated_at = ? AND a.id > ?))";
+      params.push(after_updated_at, after_updated_at, cursorId);
+    } else if (updated_after) {
       query += " AND (a.created_at >= ? OR a.updated_at >= ?)";
       params.push(updated_after, updated_after);
+    } else if (hasAfterId) {
+      query += " AND a.id > ?";
+      params.push(afterIdNum);
     }
 
     const validOrderBy = [
@@ -543,59 +472,40 @@ async function getAlerts(filters = {}) {
       "severity",
       "alert_type",
       "status",
+      "id",
     ];
     const orderByCol = validOrderBy.includes(orderBy) ? orderBy : "created_at";
     const orderDirection = order.toLowerCase() === "asc" ? "ASC" : "DESC";
-    // active（未解決）置頂，其餘依 orderBy／order
-    query += ` ORDER BY CASE WHEN a.status = 'active'::alert_status THEN 0 ELSE 1 END ASC, a.${orderByCol} ${orderDirection}`;
+
+    if (hasAfterUpdatedAt) {
+      // 增量校準：固定升序 keyset，不受 active 置頂影響
+      query += " ORDER BY a.updated_at ASC, a.id ASC";
+    } else if (keysetMode && orderByCol === "id") {
+      query += ` ORDER BY a.id ${orderDirection}`;
+    } else if (keysetMode) {
+      query += ` ORDER BY a.${orderByCol} ${orderDirection}, a.id ASC`;
+    } else {
+      // active（未解決）置頂，其餘依 orderBy／order
+      query += ` ORDER BY CASE WHEN a.status = 'active'::alert_status THEN 0 ELSE 1 END ASC, a.${orderByCol} ${orderDirection}`;
+    }
 
     query += " LIMIT ? OFFSET ?";
-    params.push(parseInt(limit), parseInt(offset));
+    params.push(parseInt(limit), keysetMode ? 0 : parseInt(offset));
 
-    let alerts = await db.query(query, params);
+    const [{ as_of: asOf }] = await db.query(
+      `SELECT to_char(CURRENT_TIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS.USTZH:TZM') AS as_of`,
+    );
 
-    // 總數：同一篩選條件的列數（不包含 limit/offset/updated_after）
-    let countQuery = `SELECT COUNT(*) as total FROM alerts a WHERE 1=1`;
-    const countParams = [];
-    if (excludeSourcesList.length > 0) {
-      const placeholders = excludeSourcesList.map(() => "?").join(", ");
-      countQuery += ` AND a.source NOT IN (${placeholders})`;
-      countParams.push(...excludeSourcesList);
-    }
-    if (actualSource) {
-      countQuery += " AND a.source = ?";
-      countParams.push(actualSource);
-    }
-    if (actualSourceId) {
-      countQuery += " AND a.source_id = ?";
-      countParams.push(actualSourceId);
-    }
-    if (alert_type) {
-      countQuery += " AND a.alert_type = ?";
-      countParams.push(alert_type);
-    }
-    if (severity) {
-      countQuery += " AND a.severity = ?";
-      countParams.push(severity);
-    }
-    if (actualStatus) {
-      countQuery += " AND a.status = ?";
-      countParams.push(actualStatus);
-    }
-    if (start_date) {
-      countQuery += ` AND a.${timeFieldCol} >= ?`;
-      countParams.push(start_date);
-    }
-    if (end_date) {
-      countQuery += ` AND a.${timeFieldCol} <= ?`;
-      countParams.push(end_date);
-    }
-
-    const countResult = await db.query(countQuery, countParams);
+    const alerts = await db.query(query, params);
+    const countResult = await db.query("SELECT COUNT(*) AS total FROM alerts a" + where, filterParams);
     const total = parseInt(countResult[0]?.total || 0);
 
     // 正規化回傳（含相容欄位）
-    const enrichedAlerts = (alerts || []).map((row) =>
+    const last = alerts.at(-1);
+    const nextCursor = hasAfterUpdatedAt && last
+      ? { afterUpdatedAt: last.cursor_updated_at, afterId: last.id }
+      : null;
+    const enrichedAlerts = alerts.map(({ cursor_updated_at, ...row }) =>
       enrichAlert({
         ...row,
         device_type_name: getDeviceTypeName(row.device_type_code),
@@ -606,7 +516,9 @@ async function getAlerts(filters = {}) {
       alerts: enrichedAlerts,
       total,
       limit: parseInt(limit),
-      offset: parseInt(offset),
+      offset: keysetMode ? 0 : parseInt(offset),
+      asOf,
+      ...(hasAfterUpdatedAt ? { nextCursor } : {}),
     };
   } catch (error) {
     alertLogger.error("取得警報列表失敗", {
@@ -717,15 +629,7 @@ async function createAlert(alertData) {
 
     if (existingAlert) {
       // 使用統一的更新處理函數
-      const result = await handleAlertUpdate(
-        existingAlert,
-        severity,
-        message,
-        actualSource,
-        source_id,
-        alert_type,
-        origin,
-      );
+      const result = await handleAlertUpdate(existingAlert.id, severity, message, rule_id, origin);
       if (result) {
         return result;
       }
@@ -748,35 +652,12 @@ async function createAlert(alertData) {
 		`;
 
     try {
-      const insertResult = await db.query(insertQuery, [
-        actualSource,
-        source_id,
-        alert_type,
-        resolvedDimensionKey,
-        rule_id,
-        severity,
-        message,
-        ALERT_STATUS.ACTIVE,
-      ]);
-
-      const alert = insertResult[0];
-
-      // 記錄警報創建日誌（結構化日誌）
-      alertLogger.debug(
-        `[alertService] ✅ 新警報創建 | ID:${alert.id} | ${actualSource}:${source_id} | ` +
-          `類型:${alert_type} | 嚴重程度:${severity}`,
-      );
-
-      const enrichedAlert = enrichAlert(alert);
-
-      // 推送 WebSocket 事件：新警報創建（優先推送，確保即時性）
-      websocketService.emitAlertNew(enrichedAlert);
-      await createAlertEvent(
-        alert.id,
-        "triggered",
-        null,
-        ALERT_STATUS.ACTIVE,
-        {
+      const { alert, hasActions } = await db.transaction(async (query) => {
+        const [row] = await query(insertQuery, [
+          actualSource, source_id, alert_type, resolvedDimensionKey,
+          rule_id, severity, message, ALERT_STATUS.ACTIVE,
+        ]);
+        const eventId = await recordAlertEvent(query, row.id, "triggered", null, {
           severity,
           source: actualSource,
           source_id,
@@ -784,50 +665,15 @@ async function createAlert(alertData) {
           dimension_key: resolvedDimensionKey,
           rule_id,
           ...(origin ? { origin } : {}),
-        },
-        null,
-      );
-
-      // 更新並推送未解決警報數量（非阻塞執行）
-      emitUnresolvedAlertCount();
-
-      // 警報連動（DI 觸發後 DO 輸出等）：非阻塞執行，避免拖慢主流程
-      setImmediate(() => {
-        alertLinkageService
-          .processLinkagesForNewAlert(enrichedAlert)
-          .catch((err) => {
-            alertLogger.warn(
-              `[alertService] 警報連動執行失敗 | alertId=${enrichedAlert?.id} | ${err?.message || String(err)}`,
-            );
-          });
-        alertAccessDoorLinkageService
-          .processAccessDoorLinkagesForNewAlert(enrichedAlert)
-          .catch((err) => {
-            alertLogger.warn(
-              `[alertService] 門禁全開連動失敗 | alertId=${enrichedAlert?.id} | ${err?.message || String(err)}`,
-            );
-          });
-        alertSipRingLinkageService
-          .processSipRingLinkagesForNewAlert(enrichedAlert)
-          .catch((err) => {
-            alertLogger.warn(
-              `[alertService] SIP 語音廣播連動失敗 | alertId=${enrichedAlert?.id} | ${err?.message || String(err)}`,
-            );
-          });
-        alertElevatorCallLinkageService
-          .processElevatorCallLinkagesForNewAlert(enrichedAlert)
-          .catch((err) => {
-            alertLogger.warn(
-              `[alertService] 電梯呼梯連動失敗 | alertId=${enrichedAlert?.id} | ${err?.message || String(err)}`,
-            );
-          });
+        });
+        const hasActions = await enqueueTriggerActions(query, eventId, rule_id);
+        return { alert: row, hasActions };
       });
 
-      // Email 通知：僅新 active 且具 rule_id 時評估（非阻塞）
-      if (enrichedAlert?.rule_id) {
-        setImmediate(() => void notifyNewAlertByEmail(enrichedAlert));
-      }
-
+      const enrichedAlert = enrichAlert(alert);
+      websocketService.emitAlertNew(enrichedAlert);
+      emitUnresolvedAlertCount();
+      if (hasActions) wakeAlertActions();
       return enrichedAlert;
     } catch (error) {
       // 如果唯一約束衝突（並發創建情況），再次嘗試查詢並更新
@@ -850,14 +696,7 @@ async function createAlert(alertData) {
         if (retryExistingAlert) {
           // 使用統一的更新處理函數（並發衝突處理）
           alertLogger.debug(`[alertService] 並發衝突，重新處理警報更新`);
-          const result = await handleAlertUpdate(
-            retryExistingAlert,
-            severity,
-            message,
-            actualSource,
-            source_id,
-            alert_type,
-          );
+          const result = await handleAlertUpdate(retryExistingAlert.id, severity, message, rule_id, origin);
           if (result) {
             return result;
           }
@@ -969,10 +808,16 @@ async function planUnignoreToActiveSafely({
   const resolveIds = sorted.slice(1).map((r) => r.id);
   const resolvedBatch = await transitionAlerts(
     resolveIds, ALERT_STATUS.IGNORED, ALERT_STATUS.RESOLVED,
-    { reason: "dedupe_same_dimension", userId },
+    {
+      reason: "dedupe_same_dimension", userId,
+      revertDo: runtimeConfigService.getAlerts()?.linkageRevertOnResolve !== false,
+    },
   );
   publishAlertStatusChanges(resolvedBatch, ALERT_STATUS.IGNORED, ALERT_STATUS.RESOLVED);
-  if (resolvedBatch.length > 0) void emitUnresolvedAlertCount();
+  if (resolvedBatch.length > 0) {
+    emitUnresolvedAlertCount();
+    wakeAlertActions();
+  }
   return {
     effectiveStatus: ALERT_STATUS.ACTIVE,
     finalAlertIds: [sorted[0].id],
@@ -1054,11 +899,13 @@ async function updateAlertStatus(
     const reason = newStatus === ALERT_STATUS.ACTIVE && effectiveStatus === ALERT_STATUS.RESOLVED
       ? "already_has_active_incident"
       : options.reason;
+    const revertDo = effectiveStatus === ALERT_STATUS.RESOLVED &&
+      runtimeConfigService.getAlerts()?.linkageRevertOnResolve !== false;
     const alertResults = await transitionAlerts(
       finalAlertIds,
       expectedStatus,
       effectiveStatus,
-      { reason, userId },
+      { reason, userId, revertDo },
     );
 
     if (alertResults.length === 0) {
@@ -1072,19 +919,7 @@ async function updateAlertStatus(
 
     void emitUnresolvedAlertCount();
 
-    if (
-      effectiveStatus === ALERT_STATUS.RESOLVED &&
-      runtimeConfigService.getAlerts()?.linkageRevertOnResolve !== false
-    ) {
-      try {
-        await alertLinkageService.revertLinkagesForResolvedAlerts(alertResults);
-      } catch (linkErr) {
-        alertLogger.warn("結案後連動 DO 復歸失敗（略過）", {
-          error: linkErr?.message || String(linkErr),
-          module: "alertService",
-        });
-      }
-    }
+    if (revertDo) wakeAlertActions();
 
     return alertResults.length;
   } catch (error) {
@@ -1331,21 +1166,8 @@ function emitUnresolvedAlertCount() {
 async function resolveAllActiveForDailyRollover() {
   const tz = runtimeConfigService.getAlerts().dailyRolloverTimezone;
   const occurredAt = new Date().toISOString();
-  const snapshot = await db.query(`SELECT * FROM alerts WHERE status = ?`, [
-    ALERT_STATUS.ACTIVE,
-  ]);
   let resolvedCount = 0;
   let ignoredResolvedCount = 0;
-
-  if ((snapshot?.length ?? 0) > 0) {
-    try {
-      await alertLinkageService.revertLinkagesForDailyRollover(snapshot);
-    } catch (linkErr) {
-      alertLogger.warn(
-        `[alertService] 日界線連動復歸部分失敗: ${linkErr?.message || linkErr}`,
-      );
-    }
-  }
 
   try {
     const counts = await closeAlertsForDailyRollover();
@@ -1358,6 +1180,8 @@ async function resolveAllActiveForDailyRollover() {
     });
     throw err;
   }
+
+  if (resolvedCount + ignoredResolvedCount > 0) wakeAlertActions();
 
   if (resolvedCount > 0) {
     alertLogger.debug(`[alertService] 日界線結案完成: ${resolvedCount} 筆 active`);

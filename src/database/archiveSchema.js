@@ -26,7 +26,7 @@ const auditedMappingTables = [
   "hvac_schedule_rule_locations",
 ];
 const preservedEventTables = [
-  "alerts", "alert_events", "alert_linkage_executions", "operational_events", "people_counting_logs",
+  "alerts", "alert_events", "alert_linkage_executions", "alert_linkage_jobs", "operational_events", "people_counting_logs",
   "isapi_access_events", "isapi_people_counting_events", "isapi_face_contrast_events",
   "ladder_sdk_events", "vehicle_passageway_logs", "energy_readings",
   "environment_readings", "roll_call_sessions", "roll_call_attendance",

@@ -102,6 +102,7 @@ async function initSchema() {
     const {
       ensureAlertSourceEnumValues,
       ensureAlertRulesMessageTemplateColumns,
+      ensureAlertActionJobsTable,
     } = require("./schemaPatches");
     await ensureAlertSourceEnumValues(targetPool);
 
@@ -637,6 +638,7 @@ async function initSchema() {
       CREATE INDEX IF NOT EXISTS idx_alert_events_alert_id ON alert_events(alert_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_alert_events_event_type ON alert_events(event_type, created_at DESC);
     `);
+    await ensureAlertActionJobsTable(targetPool);
     schemaLogger.info("alert_events 表已建立（警報事件流）", {
       module: "initSchema",
     });
@@ -726,6 +728,42 @@ async function initSchema() {
       CREATE INDEX IF NOT EXISTS idx_alert_linkage_executions_do_target ON alert_linkage_executions(do_device_id, do_address, created_at DESC);
     `);
     schemaLogger.info("alert_linkage_executions 表已建立（連動執行記錄）", {
+      module: "initSchema",
+    });
+
+    // 連動復歸工作佇列（成功 trigger 後的延時／結案／日界線復歸）
+    await targetPool.query(`
+      CREATE TABLE IF NOT EXISTS alert_linkage_jobs (
+        id BIGSERIAL PRIMARY KEY,
+        trigger_execution_id BIGINT NOT NULL REFERENCES alert_linkage_executions(id) ON DELETE CASCADE,
+        alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
+        linkage_id INTEGER NOT NULL REFERENCES alert_linkages(id) ON DELETE CASCADE,
+        do_device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+        do_address INTEGER,
+        asserted_value BOOLEAN NOT NULL,
+        revert_value BOOLEAN NOT NULL,
+        due_at TIMESTAMPTZ NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'succeeded', 'superseded', 'failed')),
+        reason VARCHAR(30) NOT NULL
+          CHECK (reason IN ('auto_off', 'resolve', 'rollover')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await createUpdatedAtTrigger(targetPool, "alert_linkage_jobs");
+    await targetPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_alert_linkage_jobs_due
+        ON alert_linkage_jobs(status, due_at);
+      CREATE INDEX IF NOT EXISTS idx_alert_linkage_jobs_do
+        ON alert_linkage_jobs(do_device_id, do_address, due_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_linkage_jobs_trigger_open
+        ON alert_linkage_jobs(trigger_execution_id)
+        WHERE status IN ('pending', 'failed');
+    `);
+    schemaLogger.info("alert_linkage_jobs 表已建立（連動復歸工作佇列）", {
       module: "initSchema",
     });
 

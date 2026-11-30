@@ -302,13 +302,14 @@ function emitAlertNew(alert) {
  * @param {string} oldStatus - 舊狀態
  * @param {string} newStatus - 新狀態
  */
-function emitAlertUpdated(alert, oldStatus, newStatus) {
+function emitAlertUpdated(alert, oldStatus, newStatus, { ruleChanged = false } = {}) {
   safeEmit(
     "alert:updated",
     {
       alert,
       oldStatus,
       newStatus,
+      ...(ruleChanged ? { ruleChanged: true } : {}),
       timestamp: new Date().toISOString(),
     },
     {

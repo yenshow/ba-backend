@@ -98,7 +98,7 @@ const BACKUP_ENRICHMENT_CASES = `
  * @param {'list'|'byId'|'backup'} [mode='list']
  * @returns {string} SELECT 語句（不含 WHERE）
  */
-function buildAlertSelectQuery(mode = "list") {
+function buildAlertSelectQuery(mode = "list", { includeCursor = false } = {}) {
   const m = String(mode || "list");
 
   if (m === "byId") {
@@ -147,6 +147,7 @@ function buildAlertSelectQuery(mode = "list") {
       a.ignored_by,
       a.created_at,
       a.updated_at,
+      ${includeCursor ? `to_char(a.updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS cursor_updated_at,` : ""}
       iu.username as ignored_by_username,
       ${ENRICHMENT_CASES.trim()}
     FROM alerts a

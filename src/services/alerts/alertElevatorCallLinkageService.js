@@ -107,28 +107,13 @@ async function processElevatorCallLinkagesForNewAlert(alert) {
   const rid = alert?.rule_id != null ? Number(alert.rule_id) : null;
   if (!Number.isInteger(rid) || rid <= 0) return;
 
-  let linkage;
-  try {
-    linkage = await getByRuleId(rid);
-  } catch (err) {
-    logger.warn("查詢電梯呼梯連動失敗", {
-      ruleId: rid,
-      error: err?.message || String(err),
-    });
-    return;
-  }
+  const linkage = await getByRuleId(rid);
   if (!linkage?.enabled) return;
 
   const selectedIds = Array.isArray(linkage.location_ids)
     ? linkage.location_ids
     : [];
-  let locations = [];
-  try {
-    locations = await loadElevatorLocations(selectedIds);
-  } catch (err) {
-    logger.warn("載入電梯呼梯目標失敗", { error: err?.message || String(err) });
-    return;
-  }
+  const locations = await loadElevatorLocations(selectedIds);
 
   if (locations.length === 0) {
     logger.warn("電梯呼梯連動已啟用但無可用電梯地點", {

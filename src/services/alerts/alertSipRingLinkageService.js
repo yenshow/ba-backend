@@ -64,26 +64,11 @@ async function processSipRingLinkagesForNewAlert(alert) {
   const rid = alert?.rule_id != null ? Number(alert.rule_id) : null;
   if (!Number.isInteger(rid) || rid <= 0) return;
 
-  let linkage;
-  try {
-    linkage = await getByRuleId(rid);
-  } catch (err) {
-    logger.warn("查詢 SIP 語音廣播連動失敗", {
-      ruleId: rid,
-      error: err?.message || String(err),
-    });
-    return;
-  }
+  const linkage = await getByRuleId(rid);
   if (!linkage?.enabled) return;
 
   const selectedIds = Array.isArray(linkage.device_ids) ? linkage.device_ids : [];
-  let devices = [];
-  try {
-    devices = await loadIndoorRingTargets(selectedIds);
-  } catch (err) {
-    logger.warn("載入語音廣播目標失敗", { error: err?.message || String(err) });
-    return;
-  }
+  const devices = await loadIndoorRingTargets(selectedIds);
 
   if (devices.length === 0) {
     logger.warn("SIP 語音廣播連動已啟用但無可用室內機", {

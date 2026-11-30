@@ -42,25 +42,10 @@ async function processAccessDoorLinkagesForNewAlert(alert) {
   const rid = alert?.rule_id != null ? Number(alert.rule_id) : null;
   if (!Number.isInteger(rid) || rid <= 0) return;
 
-  let linkage;
-  try {
-    linkage = await getByRuleId(rid);
-  } catch (err) {
-    logger.warn("查詢門禁連動失敗", {
-      ruleId: rid,
-      error: err?.message || String(err),
-    });
-    return;
-  }
+  const linkage = await getByRuleId(rid);
   if (!linkage?.enabled) return;
 
-  let devices = [];
-  try {
-    devices = await listAccessDevices();
-  } catch (err) {
-    logger.warn("載入門禁設備失敗", { error: err?.message || String(err) });
-    return;
-  }
+  let devices = await listAccessDevices();
 
   const selectedIds = Array.isArray(linkage.device_ids) ? linkage.device_ids : [];
   if (selectedIds.length > 0) {

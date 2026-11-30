@@ -6,9 +6,6 @@ const db = require("../../database/db");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
 const { normalizeElectricityTariff } = require("../../constants/taipowerTouDefaults");
-const {
-  normalizePowerFactorAdjustment,
-} = require("./powerFactorBillAdjustment");
 
 const SETTINGS_ID = 1;
 
@@ -32,7 +29,6 @@ const DEFAULT_CONFIG = {
   water_usage_vs_avg_enabled: true,
   include_device_ids: [],
   electricity_tariff: normalizeElectricityTariff({}),
-  power_factor_adjustment: normalizePowerFactorAdjustment({}),
   water_tariff: { rate: 0 },
   load_shed_stages: [],
 };
@@ -143,9 +139,6 @@ function normalizeConfig(raw) {
     water_usage_vs_avg_enabled: boolDefault(src.water_usage_vs_avg_enabled),
     include_device_ids: include,
     electricity_tariff: normalizeElectricityTariff(et),
-    power_factor_adjustment: normalizePowerFactorAdjustment(
-      src.power_factor_adjustment,
-    ),
     water_tariff: {
       rate: Number.isFinite(Number(src.water_tariff?.rate))
         ? Number(src.water_tariff.rate)
@@ -231,14 +224,20 @@ async function mergeIncidentThresholdsFromAlertRules(config) {
 
 /**
  * PUT：將表單 Incident 門檻 upsert 到 alert_rules（執行期 SSOT）
+ * @param {object} config
+ * @param {Function} [queryFn] transaction client query
  */
-async function upsertEnergyIncidentAlertRules(config) {
+async function upsertEnergyIncidentAlertRules(config, queryFn = db.query) {
   const alertRuleService = require("../alerts/alertRuleService");
   const {
     listEnergyAlertRules,
   } = require("../../constants/energyAlertRuleCatalog");
   const catalog = listEnergyAlertRules();
-  const existing = await alertRuleService.getAllRulesForSource("energy", false);
+  const existing = await alertRuleService.getAllRulesForSource(
+    "energy",
+    false,
+    queryFn,
+  );
   const byDim = new Map(
     (existing || []).map((r) => [String(r.dimension_key || ""), r]),
   );
@@ -273,24 +272,39 @@ async function upsertEnergyIncidentAlertRules(config) {
 
     const existingRule = byDim.get(template.dimension_key);
     if (existingRule) {
-      await alertRuleService.updateAlertRule(existingRule.id, {
-        enabled,
-        condition_type: template.condition_type,
-        condition_config: conditionConfig,
-      });
+      await alertRuleService.updateAlertRule(
+        existingRule.id,
+        {
+          enabled,
+          condition_type: template.condition_type,
+          condition_config: conditionConfig,
+        },
+        queryFn,
+      );
     } else {
-      await alertRuleService.createAlertRule({
-        source: template.source,
-        alert_type: template.alert_type,
-        severity: template.severity,
-        name: template.name,
-        dimension_key: template.dimension_key,
-        condition_type: template.condition_type,
-        condition_config: conditionConfig,
-        message_template_key: template.message_template_key,
-        enabled,
-      });
+      await alertRuleService.createAlertRule(
+        {
+          source: template.source,
+          alert_type: template.alert_type,
+          severity: template.severity,
+          name: template.name,
+          dimension_key: template.dimension_key,
+          condition_type: template.condition_type,
+          condition_config: conditionConfig,
+          message_template_key: template.message_template_key,
+          enabled,
+        },
+        queryFn,
+      );
     }
+  }
+}
+
+function tariffSignature(tariff) {
+  try {
+    return JSON.stringify(tariff || null);
+  } catch {
+    return "";
   }
 }
 
@@ -331,20 +345,38 @@ async function updateSettings(payload) {
   const next = normalizeConfig({ ...current.config, ...payload });
   const nextIds = next.include_device_ids || [];
   const removedIds = prevIds.filter((id) => !nextIds.includes(id));
-  const rows = await db.query(
-    `INSERT INTO energy_settings (id, config)
-     VALUES ($1, $2::jsonb)
-     ON CONFLICT (id) DO UPDATE SET config = EXCLUDED.config, updated_at = CURRENT_TIMESTAMP
-     RETURNING id, config, updated_at`,
-    [SETTINGS_ID, JSON.stringify(next)],
-  );
-  const row = rows[0];
+  const tariffChanged =
+    tariffSignature(current.config.electricity_tariff) !==
+    tariffSignature(next.electricity_tariff);
 
-  await upsertEnergyIncidentAlertRules(next);
+  const row = await db.transaction(async (query) => {
+    const rows = await query(
+      `INSERT INTO energy_settings (id, config)
+       VALUES ($1, $2::jsonb)
+       ON CONFLICT (id) DO UPDATE SET config = EXCLUDED.config, updated_at = CURRENT_TIMESTAMP
+       RETURNING id, config, updated_at`,
+      [SETTINGS_ID, JSON.stringify(next)],
+    );
+    await upsertEnergyIncidentAlertRules(next, query);
+    return rows[0];
+  });
 
   if (removedIds.length > 0) {
     const energyAlertEvaluator = require("./energyAlertEvaluator");
     await energyAlertEvaluator.disableAllDeviceEnergyAlerts(removedIds);
+  }
+
+  if (tariffChanged) {
+    const energyAggregationService = require("./energyAggregationService");
+    void energyAggregationService
+      .rebuildCurrentMonth()
+      .catch((err) => {
+        // 非同步重建失敗不回滾已儲存設定；僅記 log
+        const logger = require("../../utils/logger").createLogger(
+          "energySettingsService",
+        );
+        logger.warn("費率變更後本月彙總重建失敗", { error: err?.message || err });
+      });
   }
 
   return {

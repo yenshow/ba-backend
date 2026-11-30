@@ -616,7 +616,9 @@ router.get(
       start_date,
       end_date,
       time_field,
-      updated_after, // 增量查詢：只獲取更新時間在此之後的警報
+      updated_after, // 舊版增量查詢
+      after_id, // keyset：全量校準／增量第二鍵
+      after_updated_at, // keyset 增量
       limit,
       offset,
       orderBy,
@@ -633,7 +635,9 @@ router.get(
       start_date,
       end_date,
       time_field,
-      updated_after, // 增量查詢：只獲取更新時間在此之後的警報
+      updated_after,
+      after_id: after_id != null ? parseInt(after_id, 10) : undefined,
+      after_updated_at,
       limit: limit ? parseInt(limit) : undefined,
       offset: offset ? parseInt(offset) : undefined,
       orderBy,

@@ -10,11 +10,30 @@ const {
 
 const linkageLogger = logger.createLogger("alertLinkageService");
 
-const nowIso = () => new Date().toISOString();
+/** 記憶體計時器：僅叫醒到期工作；真相在 alert_linkage_jobs */
+const jobWakeTimers = new Map(); // jobId -> Timeout
+/** 同一 DO 序列化寫入 */
+const doWriteChains = new Map(); // doKey -> Promise
 
-const autoOffTimers = new Map(); // key -> Timeout
 const buildDoKey = (doDeviceId, doAddress) =>
   `${Number(doDeviceId)}:${Number(doAddress)}`;
+
+const REVERT_EXECUTION_TYPES = ["auto_off", "manual_revert", "rollover_revert"];
+
+function backoffSeconds(attempts) {
+  const n = Math.max(0, Number(attempts) || 0);
+  return Math.min(300, 5 * 2 ** Math.min(n, 6));
+}
+
+function enqueueDoOp(doDeviceId, doAddress, fn) {
+  const key = buildDoKey(doDeviceId, doAddress);
+  const prev = doWriteChains.get(key) || Promise.resolve();
+  const next = prev.then(fn, fn).finally(() => {
+    if (doWriteChains.get(key) === next) doWriteChains.delete(key);
+  });
+  doWriteChains.set(key, next);
+  return next;
+}
 
 async function insertExecution({
   linkageId,
@@ -67,8 +86,6 @@ const normalizeDoOutputValue = (v) => {
 };
 
 const outputValueToBool = (v) => normalizeDoOutputValue(v) === "on";
-const invertOutputValue = (v) =>
-  normalizeDoOutputValue(v) === "on" ? "off" : "on";
 
 async function writeDo({
   linkageId,
@@ -79,243 +96,335 @@ async function writeDo({
   doValue,
   createdBy = null,
 }) {
+  let cfg;
+  let error = null;
   try {
-    const cfg = await resolveModbusDeviceConfig(doDeviceId);
+    cfg = await resolveModbusDeviceConfig(doDeviceId);
     if (!cfg) {
-      const msg = `DO 設備連線設定不足 (device_id=${doDeviceId})`;
-      await insertExecution({
-        linkageId,
-        alertId,
-        executionType,
-        doDeviceId,
-        doAddress,
-        doValue,
-        success: false,
-        errorMessage: msg,
-        createdBy,
-      });
-      return { success: false, error: msg };
+      error = `DO 設備連線設定不足 (device_id=${doDeviceId})`;
+    } else if (!await modbusBatchService.writeCoilValues(Number(doAddress), Boolean(doValue), cfg)) {
+      error = "writeCoil 回傳失敗";
     }
-
-    const ok = await modbusBatchService.writeCoilValues(
-      Number(doAddress),
-      Boolean(doValue),
-      cfg,
-    );
-    if (ok) {
-      const execId = await insertExecution({
-        linkageId,
-        alertId,
-        executionType,
-        doDeviceId,
-        doAddress,
-        doValue,
-        success: true,
-        errorMessage: null,
-        createdBy,
-      });
-      void recordControlWriteEvent({
-        deviceConfig: cfg,
-        source: "alert_linkage",
-        deviceId: doDeviceId,
-        address: doAddress,
-        value: Boolean(doValue),
-        actorUserId: createdBy,
-        refTable: "alert_linkage_executions",
-        refId: execId,
-        payloadExtra: {
-          fromAlertLinkage: true,
-          linkageId,
-          executionType,
-          doDeviceId,
-          doAddress,
-          doValue: Boolean(doValue),
-        },
-      });
-      return { success: true };
-    }
-    await insertExecution({
-      linkageId,
-      alertId,
-      executionType,
-      doDeviceId,
-      doAddress,
-      doValue,
-      success: false,
-      errorMessage: "writeCoil 回傳失敗",
-      createdBy,
-    });
-    return { success: false };
   } catch (err) {
-    const msg = err?.message || String(err);
-    await insertExecution({
+    error = err?.message || String(err);
+  }
+
+  const executionId = await insertExecution({
+    linkageId,
+    alertId,
+    executionType,
+    doDeviceId,
+    doAddress,
+    doValue,
+    success: error === null,
+    errorMessage: error,
+    createdBy,
+  });
+  if (error !== null) return { success: false, error };
+
+  void recordControlWriteEvent({
+    deviceConfig: cfg,
+    source: "alert_linkage",
+    deviceId: doDeviceId,
+    address: doAddress,
+    value: Boolean(doValue),
+    actorUserId: createdBy,
+    refTable: "alert_linkage_executions",
+    refId: executionId,
+    payloadExtra: {
+      fromAlertLinkage: true,
       linkageId,
-      alertId,
       executionType,
       doDeviceId,
       doAddress,
-      doValue,
-      success: false,
-      errorMessage: msg,
-      createdBy,
-    });
-    return { success: false, error: msg };
-  }
-}
-
-function scheduleAutoOff({ linkage, alertId = null, createdBy = null }) {
-  const seconds = linkage?.auto_off_seconds;
-  if (!Number.isInteger(Number(seconds)) || Number(seconds) <= 0) return;
-
-  const doDeviceId = linkage?.do_device_id;
-  const doAddress = linkage?.do_address;
-  if (doDeviceId == null || doAddress == null) return;
-
-  const key = buildDoKey(doDeviceId, doAddress);
-  const existing = autoOffTimers.get(key);
-  if (existing) {
-    clearTimeout(existing);
-    autoOffTimers.delete(key);
-  }
-
-  const timeout = setTimeout(
-    async () => {
-      autoOffTimers.delete(key);
-      const offValue = !outputValueToBool(linkage.do_output_value);
-      try {
-        await writeDo({
-          linkageId: linkage.id,
-          alertId,
-          executionType: "auto_off",
-          doDeviceId,
-          doAddress,
-          doValue: offValue,
-          createdBy,
-        });
-      } catch (err) {
-        linkageLogger.warn("auto_off 執行失敗", {
-          linkageId: linkage?.id,
-          doDeviceId,
-          doAddress,
-          error: err?.message || String(err),
-        });
-      }
+      doValue: Boolean(doValue),
     },
-    Number(seconds) * 1000,
-  );
-
-  autoOffTimers.set(key, timeout);
+  });
+  return { success: true, executionId };
 }
 
-/**
- * 取消尚未觸發的延時 auto_off（日界線復歸 DO 前呼叫，避免與 rollover_revert 打架）
- */
-function cancelPendingAutoOffForDo(doDeviceId, doAddress) {
-  if (doDeviceId == null || doAddress == null) return;
-  const key = buildDoKey(doDeviceId, doAddress);
-  const existing = autoOffTimers.get(key);
+function clearJobWakeTimer(jobId) {
+  const id = Number(jobId);
+  if (!Number.isFinite(id)) return;
+  const existing = jobWakeTimers.get(id);
   if (existing) {
     clearTimeout(existing);
-    autoOffTimers.delete(key);
+    jobWakeTimers.delete(id);
   }
 }
 
-/**
- * 日界線：對仍為 active 的警報，依 rule_id 將連動 DO 寫回觸發值的相反狀態
- * @param {Array<Object>} activeAlerts - SELECT * FROM alerts WHERE status=active
- * @returns {Promise<{ reverted: number }>}
- */
-async function revertLinkagesForDailyRollover(activeAlerts) {
-  if (!Array.isArray(activeAlerts) || activeAlerts.length === 0) {
-    return { reverted: 0 };
-  }
-  let reverted = 0;
-  for (const a of activeAlerts) {
-    const rid = a.rule_id != null ? Number(a.rule_id) : null;
-    if (!Number.isInteger(rid) || rid <= 0) continue;
-
-    const linkages = await db.query(
-      `
-      SELECT *
-      FROM active_alert_linkages
-      WHERE enabled = true
-        AND rule_id = ?
-      ORDER BY id ASC
-    `,
-      [rid],
-    );
-
-    if (!Array.isArray(linkages) || linkages.length === 0) continue;
-
-    for (const linkage of linkages) {
-      const doDeviceId = linkage?.do_device_id;
-      const doAddress = linkage?.do_address;
-      if (doDeviceId == null || doAddress == null) continue;
-
-      cancelPendingAutoOffForDo(doDeviceId, doAddress);
-
-      await writeDo({
-        linkageId: linkage.id,
-        alertId: a.id ?? null,
-        executionType: "rollover_revert",
-        doDeviceId,
-        doAddress,
-        doValue: !outputValueToBool(linkage?.do_output_value),
-        createdBy: null,
+function armJobWakeTimer(job) {
+  const jobId = Number(job?.id);
+  if (!Number.isFinite(jobId)) return;
+  clearJobWakeTimer(jobId);
+  const dueAt = new Date(job.due_at).getTime();
+  const delay = Number.isFinite(dueAt)
+    ? Math.max(0, dueAt - Date.now())
+    : 0;
+  const timeout = setTimeout(() => {
+    jobWakeTimers.delete(jobId);
+    void processDueJobsForDo(job.do_device_id, job.do_address).catch((err) => {
+      linkageLogger.warn("到期連動復歸工作執行失敗", {
+        jobId,
+        error: err?.message || String(err),
       });
-      reverted += 1;
-    }
-  }
-  return { reverted };
+      armJobWakeTimer({ ...job, due_at: new Date(Date.now() + 5000) });
+    });
+  }, delay);
+  jobWakeTimers.set(jobId, timeout);
 }
 
 /**
- * 單筆或多筆警報結案為 resolved 時：依 rule_id 復歸對應連動 DO（與日界線 rollover_revert 語意一致）
- * @param {Array<Object>} resolvedAlerts - 已結案後之 alerts 列（須含 id、rule_id）
- * @returns {Promise<{ reverted: number }>}
+ * 尚未被成功復歸抵銷、且警報仍為 active／ignored 的成功 trigger
  */
-async function revertLinkagesForResolvedAlerts(resolvedAlerts) {
-  if (!Array.isArray(resolvedAlerts) || resolvedAlerts.length === 0) {
-    return { reverted: 0 };
-  }
-  let reverted = 0;
-  for (const a of resolvedAlerts) {
-    const rid = a.rule_id != null ? Number(a.rule_id) : null;
-    if (!Number.isInteger(rid) || rid <= 0) continue;
+async function listActiveDoDemands(doDeviceId, doAddress, excludeTriggerId) {
+  const rows = await db.query(
+    `
+    SELECT e.id, e.alert_id, e.linkage_id, e.do_device_id, e.do_address, e.do_value, e.created_at
+    FROM alert_linkage_executions e
+    INNER JOIN alerts a ON a.id = e.alert_id
+    WHERE e.execution_type = 'trigger'
+      AND e.success = TRUE
+      AND e.do_value IS NOT NULL
+      AND e.do_device_id = ?
+      AND e.do_address = ?
+      AND a.status IN ('active', 'ignored')
+      AND e.id <> ?
+      AND NOT EXISTS (
+        SELECT 1 FROM alert_linkage_jobs j
+        WHERE j.trigger_execution_id = e.id AND j.status IN ('succeeded', 'superseded')
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM alert_linkage_executions r
+        WHERE r.alert_id = e.alert_id
+          AND r.do_device_id = e.do_device_id
+          AND r.do_address = e.do_address
+          AND r.linkage_id = e.linkage_id
+          AND r.success = TRUE
+          AND r.execution_type = ANY(?::text[])
+          AND (r.created_at, r.id) > (e.created_at, e.id)
+      )
+    ORDER BY e.created_at ASC, e.id ASC
+    `,
+    [Number(doDeviceId), Number(doAddress), excludeTriggerId, REVERT_EXECUTION_TYPES],
+  );
+  return rows || [];
+}
 
-    const linkages = await db.query(
+async function listUnoffsetSuccessfulTriggersForAlert(alertId) {
+  const aid = Number(alertId);
+  if (!Number.isFinite(aid)) return [];
+  const rows = await db.query(
+    `
+    SELECT e.id, e.alert_id, e.linkage_id, e.do_device_id, e.do_address, e.do_value, e.created_at
+    FROM alert_linkage_executions e
+    WHERE e.execution_type = 'trigger'
+      AND e.success = TRUE
+      AND e.do_value IS NOT NULL
+      AND e.alert_id = ?
+      AND e.do_device_id IS NOT NULL
+      AND e.do_address IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM alert_linkage_jobs j
+        WHERE j.trigger_execution_id = e.id AND j.status IN ('succeeded', 'superseded')
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM alert_linkage_executions r
+        WHERE r.alert_id = e.alert_id
+          AND r.do_device_id = e.do_device_id
+          AND r.do_address = e.do_address
+          AND r.linkage_id = e.linkage_id
+          AND r.success = TRUE
+          AND r.execution_type = ANY(?::text[])
+          AND (r.created_at, r.id) > (e.created_at, e.id)
+      )
+    ORDER BY e.created_at ASC, e.id ASC
+    `,
+    [aid, REVERT_EXECUTION_TYPES],
+  );
+  return rows || [];
+}
+
+async function upsertLinkageJob({
+  triggerExecutionId,
+  alertId,
+  linkageId,
+  doDeviceId,
+  doAddress,
+  assertedValue,
+  revertValue,
+  dueAt,
+  reason,
+}) {
+  const [job] = await db.query(
+    `INSERT INTO alert_linkage_jobs (
+        trigger_execution_id, alert_id, linkage_id, do_device_id, do_address,
+        asserted_value, revert_value, due_at, reason
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (trigger_execution_id) WHERE status IN ('pending', 'failed')
+      DO UPDATE SET due_at = EXCLUDED.due_at, reason = EXCLUDED.reason,
+                    status = 'pending', last_error = NULL, updated_at = CURRENT_TIMESTAMP
+      RETURNING *`,
+    [
+      triggerExecutionId, alertId, linkageId, doDeviceId, doAddress,
+      assertedValue, revertValue, dueAt, reason,
+    ],
+  );
+  armJobWakeTimer(job);
+  return job;
+}
+
+async function finishRevertJob(jobId, status) {
+  clearJobWakeTimer(jobId);
+  await db.query(
+    `UPDATE alert_linkage_jobs
+     SET status = ?, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [status, jobId],
+  );
+}
+
+async function markJobFailed(jobId, errorMessage, attempts) {
+  const nextAttempts = (Number(attempts) || 0) + 1;
+  const dueAt = new Date(Date.now() + backoffSeconds(nextAttempts) * 1000);
+  const rows = await db.query(
+    `UPDATE alert_linkage_jobs
+     SET status = 'failed',
+         attempts = ?,
+         last_error = ?,
+         due_at = ?,
+         updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?
+     RETURNING *`,
+    [nextAttempts, errorMessage ? String(errorMessage) : null, dueAt.toISOString(), Number(jobId)],
+  );
+  const job = rows?.[0] || null;
+  if (job) armJobWakeTimer(job);
+  return job;
+}
+
+/**
+ * 執行單一 DO 上到期的復歸工作（序列化）
+ */
+async function processDueJobsForDo(doDeviceId, doAddress) {
+  if (doDeviceId == null || doAddress == null) return { reverted: 0 };
+  return enqueueDoOp(doDeviceId, doAddress, async () => {
+    const jobs = await db.query(
       `
       SELECT *
-      FROM active_alert_linkages
-      WHERE enabled = true
-        AND rule_id = ?
-      ORDER BY id ASC
-    `,
-      [rid],
+      FROM alert_linkage_jobs
+      WHERE status IN ('pending', 'failed')
+        AND do_device_id = ?
+        AND do_address = ?
+        AND due_at <= CURRENT_TIMESTAMP
+      ORDER BY due_at ASC, id ASC
+      `,
+      [Number(doDeviceId), Number(doAddress)],
     );
-
-    if (!Array.isArray(linkages) || linkages.length === 0) continue;
-
-    for (const linkage of linkages) {
-      const doDeviceId = linkage?.do_device_id;
-      const doAddress = linkage?.do_address;
-      if (doDeviceId == null || doAddress == null) continue;
-
-      cancelPendingAutoOffForDo(doDeviceId, doAddress);
-
-      await writeDo({
-        linkageId: linkage.id,
-        alertId: a.id ?? null,
-        executionType: "manual_revert",
-        doDeviceId,
-        doAddress,
-        doValue: !outputValueToBool(linkage?.do_output_value),
-        createdBy: null,
-      });
-      reverted += 1;
+    let reverted = 0;
+    for (const job of jobs || []) {
+      if (await executeRevertJob(job)) reverted += 1;
     }
+    return { reverted };
+  });
+}
+
+const REVERT_EXECUTION_BY_REASON = {
+  auto_off: "auto_off",
+  resolve: "manual_revert",
+  rollover: "rollover_revert",
+};
+
+async function executeRevertJob(job) {
+  const { do_device_id: doDeviceId, do_address: doAddress } = job;
+  const demands = await listActiveDoDemands(doDeviceId, doAddress, job.trigger_execution_id);
+  const remaining = demands.at(-1);
+  if (remaining && remaining.do_value === job.asserted_value) {
+    await finishRevertJob(job.id, "superseded");
+    return false;
   }
-  return { reverted };
+
+  const result = await writeDo({
+    linkageId: job.linkage_id,
+    alertId: job.alert_id,
+    executionType: REVERT_EXECUTION_BY_REASON[job.reason],
+    doDeviceId,
+    doAddress,
+    doValue: remaining?.do_value ?? job.revert_value,
+  });
+  if (result.success) {
+    await finishRevertJob(job.id, "succeeded");
+  } else {
+    await markJobFailed(job.id, result.error, job.attempts);
+  }
+  return result.success;
+}
+
+async function revertLinkagesForClosedAlert(alertId, reason) {
+  const triggers = await listUnoffsetSuccessfulTriggersForAlert(alertId);
+  const doKeys = new Set();
+  const dueAt = new Date();
+
+  for (const trigger of triggers) {
+    await upsertLinkageJob({
+      triggerExecutionId: trigger.id,
+      alertId,
+      linkageId: trigger.linkage_id,
+      doDeviceId: trigger.do_device_id,
+      doAddress: trigger.do_address,
+      assertedValue: trigger.do_value,
+      revertValue: !trigger.do_value,
+      dueAt,
+      reason,
+    });
+    doKeys.add(buildDoKey(trigger.do_device_id, trigger.do_address));
+  }
+  for (const key of doKeys) {
+    await processDueJobsForDo(...key.split(":").map(Number));
+  }
+}
+
+async function resumePendingLinkageJobs() {
+  try {
+    const jobs = await db.query(
+      `
+      SELECT *
+      FROM alert_linkage_jobs
+      WHERE status IN ('pending', 'failed')
+      ORDER BY due_at ASC, id ASC
+      `,
+    );
+    let dueProcessed = 0;
+    const dueDoKeys = new Set();
+    for (const job of jobs || []) {
+      const dueMs = new Date(job.due_at).getTime();
+      if (Number.isFinite(dueMs) && dueMs <= Date.now()) {
+        dueDoKeys.add(buildDoKey(job.do_device_id, job.do_address));
+      } else {
+        armJobWakeTimer(job);
+      }
+    }
+    for (const key of dueDoKeys) {
+      const [doDeviceId, doAddress] = key.split(":").map(Number);
+      const r = await processDueJobsForDo(doDeviceId, doAddress);
+      dueProcessed += Number(r?.reverted || 0);
+    }
+    if ((jobs || []).length > 0) {
+      linkageLogger.info("已恢復連動復歸工作", {
+        openJobs: jobs.length,
+        dueProcessed,
+      });
+    }
+    return { openJobs: (jobs || []).length, dueProcessed };
+  } catch (err) {
+    linkageLogger.warn("恢復連動復歸工作失敗", {
+      error: err?.message || String(err),
+    });
+    return { openJobs: 0, dueProcessed: 0, error: err?.message || String(err) };
+  }
 }
 
 function mapLinkageRowFromJoin(row) {
@@ -595,7 +704,7 @@ async function deleteLinkage(id) {
   return rows?.[0] || null;
 }
 
-async function processLinkagesForNewAlert(alert, { createdBy = null } = {}) {
+async function processLinkagesForNewAlert(alert) {
   const a = alert || {};
   const rid = a.rule_id != null ? Number(a.rule_id) : null;
   if (!Number.isInteger(rid) || rid <= 0) return { processed: 0 };
@@ -620,18 +729,61 @@ async function processLinkagesForNewAlert(alert, { createdBy = null } = {}) {
     const doAddress = linkage?.do_address;
     if (doDeviceId == null || doAddress == null) continue;
 
-    await writeDo({
-      linkageId: linkage.id,
-      alertId: a.id ?? null,
-      executionType: "trigger",
-      doDeviceId,
-      doAddress,
-      doValue: outputValueToBool(linkage?.do_output_value),
-      createdBy,
-    });
+    const result = await enqueueDoOp(doDeviceId, doAddress, () =>
+      db.transaction(async (query) => {
+        // Keep the status stable until the write and its execution record are visible.
+        const [active] = await query(
+          `SELECT id FROM alerts WHERE id = ? AND status = 'active' AND rule_id = ?
+           FOR NO KEY UPDATE`,
+          [a.id, rid],
+        );
+        if (!active) return false;
 
-    scheduleAutoOff({ linkage, alertId: a.id ?? null, createdBy });
-    processed += 1;
+        const [previous] = await query(
+          `SELECT id, do_value, created_at AT TIME ZONE current_setting('TimeZone') AS triggered_at
+           FROM alert_linkage_executions
+           WHERE alert_id = ? AND linkage_id = ? AND execution_type = 'trigger' AND success
+           ORDER BY id DESC LIMIT 1`,
+          [a.id, linkage.id],
+        );
+        const asserted = previous?.do_value ?? outputValueToBool(linkage.do_output_value);
+        const writeResult = previous ? { success: true, executionId: previous.id } : await writeDo({
+          linkageId: linkage.id,
+          alertId: a.id,
+          executionType: "trigger",
+          doDeviceId,
+          doAddress,
+          doValue: asserted,
+        });
+        if (!writeResult.success || !writeResult.executionId) {
+          throw new Error(writeResult.error || "警報 DO 觸發失敗");
+        }
+
+        const seconds = Number(linkage.auto_off_seconds);
+        if (Number.isInteger(seconds) && seconds > 0) {
+          const [scheduled] = await query(
+            "SELECT id FROM alert_linkage_jobs WHERE trigger_execution_id = ? LIMIT 1",
+            [writeResult.executionId],
+          );
+          if (!scheduled) {
+            const triggeredAt = previous ? previous.triggered_at.getTime() : Date.now();
+            await upsertLinkageJob({
+              triggerExecutionId: writeResult.executionId,
+              alertId: a.id,
+              linkageId: linkage.id,
+              doDeviceId,
+              doAddress,
+              assertedValue: asserted,
+              revertValue: !asserted,
+              dueAt: new Date(triggeredAt + seconds * 1000),
+              reason: "auto_off",
+            });
+          }
+        }
+        return !previous;
+      }),
+    );
+    if (result) processed += 1;
   }
 
   return { processed };
@@ -736,9 +888,8 @@ module.exports = {
   deleteLinkage,
   processLinkagesForNewAlert,
   manualTriggerLinkage,
-  cancelPendingAutoOffForDo,
-  revertLinkagesForDailyRollover,
-  revertLinkagesForResolvedAlerts,
+  revertLinkagesForClosedAlert,
+  resumePendingLinkageJobs,
   getSingleLinkageByRuleId,
   getLatestLinkagesByRuleIds,
   upsertSingleLinkageForRule,

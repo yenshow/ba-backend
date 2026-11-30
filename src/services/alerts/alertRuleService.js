@@ -438,7 +438,7 @@ async function getThresholdRules(source, parameter = null) {
  * @param {boolean} enabled - 是否只查詢啟用的規則（預設 true）
  * @returns {Promise<Array>}
  */
-async function getAllRulesForSource(source, enabled = true) {
+async function getAllRulesForSource(source, enabled = true, queryFn = db.query) {
   try {
     let query = `
       SELECT * FROM active_alert_rules
@@ -453,7 +453,7 @@ async function getAllRulesForSource(source, enabled = true) {
     query +=
       " ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'error' THEN 2 WHEN 'warning' THEN 3 END, id DESC";
 
-    const result = await db.query(query, params);
+    const result = await queryFn(query, params);
     return result || [];
   } catch (error) {
     ruleLogger.error("查詢來源所有規則失敗", {
@@ -526,12 +526,12 @@ function deriveRuleDimensionKey({
 }
 
 /**
- * 查詢錯誤次數規則
+ * 查詢錯誤次數規則清單（啟用中）
  * @param {string} source - 系統來源
  * @param {string} alertType - 警報類型
- * @returns {Promise<Object|null>} 錯誤次數規則（如果存在）
+ * @returns {Promise<Array>}
  */
-async function getErrorCountRule(source, alertType) {
+async function getErrorCountRules(source, alertType) {
   try {
     const query = `
       SELECT * FROM active_alert_rules
@@ -540,11 +540,10 @@ async function getErrorCountRule(source, alertType) {
         AND condition_type = 'error_count'
         AND enabled = TRUE
       ORDER BY id DESC
-      LIMIT 1
     `;
 
     const result = await db.query(query, [source, alertType]);
-    return result && result.length > 0 ? result[0] : null;
+    return result || [];
   } catch (error) {
     ruleLogger.error("查詢錯誤次數規則失敗", {
       source,
@@ -552,7 +551,191 @@ async function getErrorCountRule(source, alertType) {
       error: error?.message || String(error),
       module: "alertRuleService",
     });
-    return null;
+    return [];
+  }
+}
+
+/**
+ * 依範圍挑選最具體的錯誤次數規則
+ * @param {string} source
+ * @param {string} alertType
+ * @param {Object|Object[]|null} scopeOrScopes - { systemId, locationId, zoneId } 或陣列；空陣列＝僅全域
+ * @returns {Promise<Object|null>}
+ */
+async function getErrorCountRule(source, alertType, scopeOrScopes = null) {
+  const rules = await getErrorCountRules(source, alertType);
+  if (!rules.length) return null;
+  if (scopeOrScopes == null) {
+    // 無範圍時僅允許全域規則，避免誤套地點／區域規則
+    return pickMostSpecificRule(rules, []);
+  }
+  return pickMostSpecificRule(rules, scopeOrScopes);
+}
+
+/**
+ * 規則是否適用於單一地點／區域／系統範圍
+ * target_type 空白＝全域；system／location／zone 比對對應 id
+ * @param {Object} rule
+ * @param {{ systemId?: number, locationId?: number, zoneId?: number }} scope
+ * @returns {boolean}
+ */
+function ruleAppliesToScope(rule, scope) {
+  if (!rule || !scope) return false;
+  const t = String(rule.target_type ?? "").trim().toLowerCase();
+  const tid = rule.target_id != null ? Number(rule.target_id) : null;
+  if (!t) return true;
+  if (!Number.isFinite(tid)) return false;
+  if (t === "location") return Number(scope.locationId) === tid;
+  if (t === "zone") return Number(scope.zoneId) === tid;
+  if (t === "system") return Number(scope.systemId) === tid;
+  return false;
+}
+
+/**
+ * 規則是否適用於任一範圍；scopes 為空時僅全域規則適用
+ * @param {Object} rule
+ * @param {Array<{ systemId?: number, locationId?: number, zoneId?: number }>} scopes
+ * @returns {boolean}
+ */
+function ruleAppliesToAnyScope(rule, scopes) {
+  if (!rule) return false;
+  const list = Array.isArray(scopes) ? scopes : [];
+  if (list.length === 0) {
+    const t = String(rule.target_type ?? "").trim().toLowerCase();
+    return !t;
+  }
+  return list.some((scope) => ruleAppliesToScope(rule, scope));
+}
+
+/**
+ * 具體程度：system > location > zone > 全域
+ * @param {Object} rule
+ * @returns {number}
+ */
+function ruleSpecificityScore(rule) {
+  const t = String(rule?.target_type ?? "").trim().toLowerCase();
+  if (t === "system") return 4;
+  if (t === "location") return 3;
+  if (t === "zone") return 2;
+  if (!t) return 1;
+  return 0;
+}
+
+/**
+ * 比較規則優先序（較具體／較嚴重／較新者優先；回傳負值表示 a 較優）
+ */
+function compareRulesBySpecificity(a, b) {
+  const sa = ruleSpecificityScore(a);
+  const sb = ruleSpecificityScore(b);
+  if (sa !== sb) return sb - sa;
+  const orderA = SEVERITY_ORDER[a?.severity] || 999;
+  const orderB = SEVERITY_ORDER[b?.severity] || 999;
+  if (orderA !== orderB) return orderA - orderB;
+  return Number(b?.id || 0) - Number(a?.id || 0);
+}
+
+/**
+ * 從規則清單挑出適用於範圍且最具體的一筆
+ * @param {Array} rules
+ * @param {Object|Object[]|null} scopeOrScopes
+ * @returns {Object|null}
+ */
+function pickMostSpecificRule(rules, scopeOrScopes = null) {
+  if (!Array.isArray(rules) || rules.length === 0) return null;
+  const scopes = Array.isArray(scopeOrScopes)
+    ? scopeOrScopes
+    : scopeOrScopes
+      ? [scopeOrScopes]
+      : [];
+  const candidates = rules.filter((r) => ruleAppliesToAnyScope(r, scopes));
+  if (candidates.length === 0) return null;
+  candidates.sort(compareRulesBySpecificity);
+  return candidates[0];
+}
+
+/**
+ * 篩出適用規則並依優先序排序（較具體在前）
+ * @param {Array} rules
+ * @param {Object|Object[]|null} scopeOrScopes
+ * @returns {Array}
+ */
+function filterAndSortRulesForScope(rules, scopeOrScopes = null) {
+  if (!Array.isArray(rules) || rules.length === 0) return [];
+  const scopes = Array.isArray(scopeOrScopes)
+    ? scopeOrScopes
+    : scopeOrScopes
+      ? [scopeOrScopes]
+      : [];
+  return rules
+    .filter((r) => ruleAppliesToAnyScope(r, scopes))
+    .sort(compareRulesBySpecificity);
+}
+
+/**
+ * 依警報來源解析可套用規則的地點／區域範圍
+ * - device：找出 device_ids 含該設備的所有 location_systems
+ * - 其餘：source_id 視為 location_systems.id
+ * @param {string} source
+ * @param {number} sourceId
+ * @returns {Promise<Array<{ systemId: number, locationId: number, zoneId: number }>>}
+ */
+async function resolveScopesForAlertSource(source, sourceId) {
+  const sid = Number(sourceId);
+  if (!Number.isFinite(sid)) return [];
+  try {
+    if (String(source) === "device") {
+      const rows = await db.query(
+        `SELECT ls.id AS system_id, ls.location_id, l.zone_id
+         FROM active_location_systems ls
+         JOIN active_locations l ON l.id = ls.location_id
+         WHERE COALESCE(ls.system_config->'device_ids', '[]'::jsonb)
+               @> to_jsonb(ARRAY[?]::int[])`,
+        [sid],
+      );
+      return (rows || [])
+        .map((r) => ({
+          systemId: Number(r.system_id),
+          locationId: Number(r.location_id),
+          zoneId: Number(r.zone_id),
+        }))
+        .filter(
+          (s) =>
+            Number.isFinite(s.systemId) &&
+            Number.isFinite(s.locationId) &&
+            Number.isFinite(s.zoneId),
+        );
+    }
+
+    const rows = await db.query(
+      `SELECT ls.id AS system_id, ls.location_id, l.zone_id
+       FROM active_location_systems ls
+       JOIN active_locations l ON l.id = ls.location_id
+       WHERE ls.id = ?
+       LIMIT 1`,
+      [sid],
+    );
+    const r = rows?.[0];
+    if (!r) return [];
+    return [
+      {
+        systemId: Number(r.system_id),
+        locationId: Number(r.location_id),
+        zoneId: Number(r.zone_id),
+      },
+    ].filter(
+      (s) =>
+        Number.isFinite(s.systemId) &&
+        Number.isFinite(s.locationId) &&
+        Number.isFinite(s.zoneId),
+    );
+  } catch (error) {
+    ruleLogger.error("解析警報規則範圍失敗", {
+      source,
+      sourceId: sid,
+      error: error?.message || String(error),
+      module: "alertRuleService",
+    });
+    return [];
   }
 }
 
@@ -561,7 +744,7 @@ async function getErrorCountRule(source, alertType) {
  * @param {Object} payload
  * @returns {Promise<Object>} 建立後的規則
  */
-async function createAlertRule(payload) {
+async function createAlertRule(payload, queryFn = db.query) {
   const {
     source,
     alert_type,
@@ -603,7 +786,7 @@ async function createAlertRule(payload) {
     RETURNING *
   `;
 
-  const result = await db.query(query, [
+  const result = await queryFn(query, [
     source,
     alert_type,
     severity,
@@ -643,8 +826,8 @@ async function createAlertRule(payload) {
  * @param {Object} updates
  * @returns {Promise<Object>} 更新後規則
  */
-async function updateAlertRule(id, updates) {
-  const existingResult = await db.query(
+async function updateAlertRule(id, updates, queryFn = db.query) {
+  const existingResult = await queryFn(
     "SELECT * FROM active_alert_rules WHERE id = ? LIMIT 1",
     [id],
   );
@@ -769,7 +952,7 @@ async function updateAlertRule(id, updates) {
     WHERE id = ?
     RETURNING *
   `;
-  const result = await db.query(query, params);
+  const result = await queryFn(query, params);
   const updatedRule = result?.[0] || null;
   if (!updatedRule) {
     throwApiError(C.ALERT_RULE_UPDATE_FAILED, "更新警報規則失敗", {
@@ -989,6 +1172,7 @@ async function getAllRules(enabled = true) {
 module.exports = {
   getAlertRules,
   getThresholdRules,
+  getErrorCountRules,
   getErrorCountRule,
   getEnabledDiDoRules,
   getAllRulesForSource,
@@ -1003,6 +1187,13 @@ module.exports = {
   getThresholdOperatorDisplayLabel,
   groupRulesByParameter,
   matchRule,
+  ruleAppliesToScope,
+  ruleAppliesToAnyScope,
+  ruleSpecificityScore,
+  compareRulesBySpecificity,
+  pickMostSpecificRule,
+  filterAndSortRulesForScope,
+  resolveScopesForAlertSource,
   clearThresholdRulesCache,
   SEVERITY_ORDER,
   renderRuleMessage,

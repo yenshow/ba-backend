@@ -1,39 +1,35 @@
 /**
  * 能源彙總排程（由 licenseRuntimeService 依 energy 授權啟停）
+ * 營運日界：Asia/Taipei
  */
 const logger = require("../../utils/logger").createLogger(
   "energyAggregationScheduler",
 );
 const energyAggregationService = require("./energyAggregationService");
+const { createDailyLocalScheduler } = require("../../utils/dailyLocalScheduler");
+const { ENERGY_TZ, startOfOperaHour } = require("../../utils/energyTime");
 
-let hourAggIntervalId = null;
+let hourAggTimeoutId = null;
 let partialHourAggIntervalId = null;
-let dayAggTimeoutId = null;
-let dayAggIntervalId = null;
+let dayScheduler = null;
 let started = false;
 
-const scheduleDailyAtUtc = (hour, minute, fn) => {
-  const now = new Date();
-  const next = new Date(
-    Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      hour,
-      minute,
-      0,
-      0,
-    ),
-  );
-  if (next.getTime() <= now.getTime()) {
-    next.setUTCDate(next.getUTCDate() + 1);
-  }
-  const delay = Math.max(0, next.getTime() - now.getTime());
-  const safeRun = () => Promise.resolve(fn()).catch(() => {});
-  return setTimeout(() => {
-    void safeRun();
-    dayAggIntervalId = setInterval(() => void safeRun(), 24 * 60 * 60 * 1000);
-  }, delay);
+const msUntilNextOperaHourPlus = (offsetMs = 5_000, now = new Date()) => {
+  const next = new Date(startOfOperaHour(now).getTime() + 3600_000 + offsetMs);
+  return Math.max(1_000, next.getTime() - now.getTime());
+};
+
+const scheduleHourAligned = (fn) => {
+  const run = async () => {
+    try {
+      await fn();
+    } catch (err) {
+      logger.warn("能源彙總 hour 失敗", { error: err?.message || err });
+    } finally {
+      hourAggTimeoutId = setTimeout(() => void run(), msUntilNextOperaHourPlus());
+    }
+  };
+  hourAggTimeoutId = setTimeout(() => void run(), msUntilNextOperaHourPlus());
 };
 
 const startEnergyAggregationScheduler = () => {
@@ -42,24 +38,17 @@ const startEnergyAggregationScheduler = () => {
   }
   started = true;
 
-  const runHourAgg = async () => {
-    try {
-      await energyAggregationService.computeAndSaveHour();
-    } catch (err) {
-      logger.warn("能源彙總 hour 失敗", { error: err.message });
-    }
-  };
+  // 啟動只跑一次 rebuild（含今日 hour＋近 7 天／本月），避免重複寫桶
+  setImmediate(() =>
+    energyAggregationService
+      .rebuildAggregates()
+      .catch((err) =>
+        logger.warn("能源彙總重建（本月+7天）失敗", { error: err.message }),
+      ),
+  );
 
-  setImmediate(async () => {
-    await runHourAgg();
-    try {
-      await energyAggregationService.backfillTodayHours();
-    } catch (err) {
-      logger.warn("能源彙總 hour 補寫失敗", { error: err.message });
-    }
-  });
+  scheduleHourAligned(() => energyAggregationService.computeAndSaveHour());
 
-  hourAggIntervalId = setInterval(runHourAgg, 60 * 60 * 1000);
   partialHourAggIntervalId = setInterval(
     () =>
       energyAggregationService
@@ -70,29 +59,34 @@ const startEnergyAggregationScheduler = () => {
     15 * 60 * 1000,
   );
 
-  setImmediate(() =>
-    energyAggregationService
-      .backfillRecentDays(7)
-      .catch((err) => logger.warn("能源彙總 day 補寫失敗", { error: err.message })),
-  );
+  const dayFactory = createDailyLocalScheduler({
+    name: "energy-day-agg",
+    getSchedule: () => ({
+      enabled: true,
+      timezone: ENERGY_TZ,
+      hour: 0,
+      minute: 5,
+    }),
+    runJob: async () => {
+      await energyAggregationService.computeAndSaveDay();
+    },
+    runOnStart: false,
+  });
+  dayScheduler = dayFactory.startScheduler();
 
-  dayAggTimeoutId = scheduleDailyAtUtc(0, 5, () =>
-    energyAggregationService.computeAndSaveDay(),
-  );
-
-  logger.info("能源彙總排程已啟用");
+  logger.info("能源彙總排程已啟用（Asia/Taipei）");
   return { started: true, alreadyRunning: false };
 };
 
 const stopEnergyAggregationScheduler = () => {
-  if (hourAggIntervalId) clearInterval(hourAggIntervalId);
+  if (hourAggTimeoutId) clearTimeout(hourAggTimeoutId);
   if (partialHourAggIntervalId) clearInterval(partialHourAggIntervalId);
-  if (dayAggTimeoutId) clearTimeout(dayAggTimeoutId);
-  if (dayAggIntervalId) clearInterval(dayAggIntervalId);
-  hourAggIntervalId = null;
+  if (dayScheduler) {
+    dayScheduler.stop();
+    dayScheduler = null;
+  }
+  hourAggTimeoutId = null;
   partialHourAggIntervalId = null;
-  dayAggTimeoutId = null;
-  dayAggIntervalId = null;
   started = false;
   return { stopped: true };
 };

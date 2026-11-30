@@ -1,20 +1,42 @@
 /**
- * 能源用量彙總：累積差分 + TOU（Asia/Taipei）
+ * 能源用量彙總：跨桶累積差分 + TOU（營運日界 Asia/Taipei）
  */
 const db = require("../../database/db");
 const energySettingsService = require("./energySettingsService");
 const { classifyTouBand } = require("../../constants/taipowerTouDefaults");
+const {
+  startOfOperaDay,
+  startOfOperaMonth,
+  startOfOperaHour,
+  previousOperaDayRange,
+  operaMonthRange,
+  previousOperaHourRange,
+  eachOperaHour,
+  eachOperaDay,
+  eachOperaMonth,
+  defaultRebuildFrom,
+} = require("../../utils/energyTime");
 const logger = require("../../utils/logger").createLogger(
   "energyAggregationService",
 );
 
-async function getIncludeDeviceIds() {
-  const { config } = await energySettingsService.getSettings();
-  return config.include_device_ids || [];
-}
+const parseData = (raw) =>
+  typeof raw === "string" ? JSON.parse(raw) : raw || {};
 
+/**
+ * 跨桶差分：基準＝periodStart 前最近一筆；終點＝[start,end) 內最後一筆。
+ * 無終點 → 全 null（不寫假 0）。無基準但有桶內讀數 → cold-start 用桶內首筆。
+ */
 async function computeDeltaForDevice(deviceId, periodStart, periodEnd) {
-  const rows = await db.query(
+  const empty = {
+    delta_energy_kwh: null,
+    delta_water_m3: null,
+    max_power_kw: null,
+    max_demand_kw: null,
+    meter_reset: false,
+  };
+
+  const inBucket = await db.query(
     `
     SELECT recorded_at, data
     FROM energy_readings
@@ -25,77 +47,91 @@ async function computeDeltaForDevice(deviceId, periodStart, periodEnd) {
     `,
     [deviceId, periodStart, periodEnd],
   );
-  if (!rows?.length) {
-    return {
-      delta_energy_kwh: null,
-      delta_water_m3: null,
-      max_power_kw: null,
-      max_demand_kw: null,
-    };
-  }
 
-  const first = typeof rows[0].data === "string" ? JSON.parse(rows[0].data) : rows[0].data;
-  const last =
-    typeof rows[rows.length - 1].data === "string"
-      ? JSON.parse(rows[rows.length - 1].data)
-      : rows[rows.length - 1].data;
+  if (!inBucket?.length) return empty;
+
+  const baselineRows = await db.query(
+    `
+    SELECT recorded_at, data
+    FROM energy_readings
+    WHERE device_id = $1
+      AND recorded_at < $2
+    ORDER BY recorded_at DESC
+    LIMIT 1
+    `,
+    [deviceId, periodStart],
+  );
+
+  const endRow = inBucket[inBucket.length - 1];
+  const endData = parseData(endRow.data);
+  const baselineRow = baselineRows?.[0] || null;
+  const startData = baselineRow
+    ? parseData(baselineRow.data)
+    : parseData(inBucket[0].data);
 
   const diff = (a, b) => {
     if (typeof a !== "number" || typeof b !== "number") return null;
     const d = b - a;
     if (d < 0) {
       logger.warn("累積量負差（視為換表／溢位）", { deviceId, a, b });
-      return 0;
+      return { value: 0, reset: true };
     }
-    return d;
+    return { value: d, reset: false };
   };
+
+  const energy = diff(startData?.active_energy, endData?.active_energy);
+  const water = diff(startData?.water_volume, endData?.water_volume);
 
   let maxPower = null;
   let maxDemand = null;
-  for (const r of rows) {
-    const data = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+  for (const r of inBucket) {
+    const data = parseData(r.data);
     if (typeof data?.active_power === "number") {
-      maxPower = maxPower == null ? data.active_power : Math.max(maxPower, data.active_power);
+      maxPower =
+        maxPower == null ? data.active_power : Math.max(maxPower, data.active_power);
     }
     if (typeof data?.demand === "number") {
-      maxDemand = maxDemand == null ? data.demand : Math.max(maxDemand, data.demand);
+      maxDemand =
+        maxDemand == null ? data.demand : Math.max(maxDemand, data.demand);
     }
   }
 
   return {
-    delta_energy_kwh: diff(first?.active_energy, last?.active_energy),
-    delta_water_m3: diff(first?.water_volume, last?.water_volume),
+    delta_energy_kwh: energy ? energy.value : null,
+    delta_water_m3: water ? water.value : null,
     max_power_kw: maxPower,
     max_demand_kw: maxDemand,
+    meter_reset: Boolean(energy?.reset || water?.reset),
   };
 }
 
 async function upsertBucket({ deviceId, bucketType, bucketAt, periodEnd, tariff }) {
-  const deltas = await computeDeltaForDevice(deviceId, bucketAt, periodEnd);
+  let deltas;
   let tou_peak_kwh = null;
   let tou_semi_peak_kwh = null;
   let tou_off_peak_kwh = null;
-
-  if (bucketType === "hour" && deltas.delta_energy_kwh != null) {
-    const band = classifyTouBand(bucketAt, tariff);
-    tou_peak_kwh = band === "peak" ? deltas.delta_energy_kwh : 0;
-    tou_semi_peak_kwh = band === "semi_peak" ? deltas.delta_energy_kwh : 0;
-    tou_off_peak_kwh = band === "off_peak" ? deltas.delta_energy_kwh : 0;
-  }
+  let coverage = null;
 
   if (bucketType === "day" || bucketType === "month") {
     const childType = bucketType === "day" ? "hour" : "day";
+    // 進行中的日桶仍以完整營運日為準，避免月桶把今天計為完整。
+    const expected = childType === "hour" ? 24 : eachOperaDay(bucketAt, periodEnd).length;
     const childRows = await db.query(
       `
       SELECT
         COUNT(*)::int AS n,
-        COALESCE(SUM(tou_peak_kwh), 0) AS peak,
-        COALESCE(SUM(tou_semi_peak_kwh), 0) AS semi,
-        COALESCE(SUM(tou_off_peak_kwh), 0) AS off,
-        COALESCE(SUM(delta_energy_kwh), 0) AS energy,
-        COALESCE(SUM(delta_water_m3), 0) AS water,
+        COUNT(*) FILTER (WHERE
+          (delta_energy_kwh IS NOT NULL OR delta_water_m3 IS NOT NULL)
+          AND ($2 = 'hour' OR data #> '{coverage,complete}' = 'true'::jsonb)
+        )::int AS covered,
+        SUM(tou_peak_kwh) AS peak,
+        SUM(tou_semi_peak_kwh) AS semi,
+        SUM(tou_off_peak_kwh) AS off,
+        SUM(delta_energy_kwh) AS energy,
+        SUM(delta_water_m3) AS water,
         MAX(max_power_kw) AS max_power,
-        MAX(max_demand_kw) AS max_demand
+        MAX(max_demand_kw) AS max_demand,
+        BOOL_OR(data -> 'meter_reset' = 'true'::jsonb) AS meter_reset
       FROM energy_usage_aggregated
       WHERE device_id = $1
         AND bucket_type = $2
@@ -105,16 +141,37 @@ async function upsertBucket({ deviceId, bucketType, bucketAt, periodEnd, tariff 
       [deviceId, childType, bucketAt, periodEnd],
     );
     const c = childRows?.[0];
-    if (c && Number(c.n) > 0) {
-      deltas.delta_energy_kwh = Number(c.energy) || 0;
-      deltas.delta_water_m3 = Number(c.water) || 0;
-      deltas.max_power_kw = c.max_power != null ? Number(c.max_power) : deltas.max_power_kw;
-      deltas.max_demand_kw = c.max_demand != null ? Number(c.max_demand) : deltas.max_demand_kw;
-      tou_peak_kwh = Number(c.peak) || 0;
-      tou_semi_peak_kwh = Number(c.semi) || 0;
-      tou_off_peak_kwh = Number(c.off) || 0;
+    const childCount = Number(c?.covered) || 0;
+    coverage = {
+      child_type: childType,
+      child_count: childCount,
+      expected,
+      complete: expected > 0 && childCount === expected,
+    };
+    if (Number(c?.n) > 0) {
+      deltas = {
+        delta_energy_kwh: c.energy,
+        delta_water_m3: c.water,
+        max_power_kw: c.max_power,
+        max_demand_kw: c.max_demand,
+        meter_reset: c.meter_reset,
+      };
+      tou_peak_kwh = c.peak;
+      tou_semi_peak_kwh = c.semi;
+      tou_off_peak_kwh = c.off;
     }
   }
+
+  deltas ??= await computeDeltaForDevice(deviceId, bucketAt, periodEnd);
+  if (bucketType === "hour" && deltas.delta_energy_kwh != null) {
+    const band = classifyTouBand(bucketAt, tariff);
+    tou_peak_kwh = band === "peak" ? deltas.delta_energy_kwh : 0;
+    tou_semi_peak_kwh = band === "semi_peak" ? deltas.delta_energy_kwh : 0;
+    tou_off_peak_kwh = band === "off_peak" ? deltas.delta_energy_kwh : 0;
+  }
+  const meta = {};
+  if (coverage) meta.coverage = coverage;
+  if (deltas.meter_reset) meta.meter_reset = true;
 
   await db.query(
     `
@@ -147,15 +204,13 @@ async function upsertBucket({ deviceId, bucketType, bucketAt, periodEnd, tariff 
       tou_off_peak_kwh,
       deltas.max_power_kw,
       deltas.max_demand_kw,
-      JSON.stringify({}),
+      JSON.stringify(meta),
     ],
   );
 }
 
-async function computeAndSaveBucket(bucketType, bucketAt, periodEnd) {
-  const ids = await getIncludeDeviceIds();
-  const { config } = await energySettingsService.getSettings();
-  for (const deviceId of ids) {
+async function computeAndSaveBucket(bucketType, bucketAt, periodEnd, config) {
+  for (const deviceId of config.include_device_ids || []) {
     try {
       await upsertBucket({
         deviceId,
@@ -170,74 +225,83 @@ async function computeAndSaveBucket(bucketType, bucketAt, periodEnd) {
   }
 }
 
-async function computeAndSaveHour() {
-  const now = new Date();
-  const bucketAt = new Date(
-    Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      now.getUTCHours() - 1,
-      0,
-      0,
-      0,
-    ),
-  );
-  const periodEnd = new Date(bucketAt.getTime() + 60 * 60 * 1000);
-  await computeAndSaveBucket("hour", bucketAt, periodEnd);
+/** 已結束上一營運小時 */
+async function computeAndSaveHour(now = new Date()) {
+  const { start, end } = previousOperaHourRange(now);
+  const { config } = await energySettingsService.getSettings();
+  await computeAndSaveBucket("hour", start, end, config);
 }
 
-async function upsertPartialCurrentHour() {
-  const now = new Date();
-  const bucketAt = new Date(
-    Date.UTC(
-      now.getUTCFullYear(),
-      now.getUTCMonth(),
-      now.getUTCDate(),
-      now.getUTCHours(),
-      0,
-      0,
-      0,
-    ),
-  );
-  await computeAndSaveBucket("hour", bucketAt, now);
+async function upsertPartialCurrentHour(now = new Date()) {
+  const bucketAt = startOfOperaHour(now);
+  const { config } = await energySettingsService.getSettings();
+  await computeAndSaveBucket("hour", bucketAt, now, config);
 }
 
-async function computeAndSaveDay() {
-  const now = new Date();
-  const bucketAt = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1, 0, 0, 0, 0),
-  );
-  const periodEnd = new Date(bucketAt.getTime() + 24 * 60 * 60 * 1000);
-  await computeAndSaveBucket("day", bucketAt, periodEnd);
+/** 日結：先補齊昨日各 hour → day → month */
+async function computeAndSaveDay(now = new Date()) {
+  const { start: dayStart, end: dayEnd } = previousOperaDayRange(now);
+  const { config } = await energySettingsService.getSettings();
+  for (const hourAt of eachOperaHour(dayStart, dayEnd)) {
+    const hourEnd = new Date(hourAt.getTime() + 3600_000);
+    await computeAndSaveBucket("hour", hourAt, hourEnd, config);
+  }
+  await computeAndSaveBucket("day", dayStart, dayEnd, config);
 
-  const monthAt = new Date(Date.UTC(bucketAt.getUTCFullYear(), bucketAt.getUTCMonth(), 1));
-  const monthEnd = new Date(Date.UTC(bucketAt.getUTCFullYear(), bucketAt.getUTCMonth() + 1, 1));
-  await computeAndSaveBucket("month", monthAt, monthEnd);
+  const { start: monthAt, end: monthEnd } = operaMonthRange(dayStart);
+  await computeAndSaveBucket("month", monthAt, monthEnd, config);
 }
 
-async function backfillTodayHours() {
+/**
+ * 重建區間彙總：先 hour，再 day，再 month
+ * @param {{ from?: Date|string, to?: Date|string }} [opts]
+ */
+async function rebuildAggregates(opts = {}) {
   const now = new Date();
-  const start = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0),
+  const from = opts.from ? new Date(opts.from) : defaultRebuildFrom(now, 7);
+  const to = opts.to ? new Date(opts.to) : now;
+  const { config } = await energySettingsService.getSettings();
+  logger.info("開始重建能源彙總", {
+    from: from.toISOString(),
+    to: to.toISOString(),
+  });
+
+  const hourEndBound = new Date(
+    Math.max(to.getTime(), startOfOperaHour(now).getTime() + 1),
   );
-  for (let h = 0; h <= now.getUTCHours(); h++) {
-    const bucketAt = new Date(start.getTime() + h * 3600 * 1000);
-    const periodEnd = new Date(bucketAt.getTime() + 3600 * 1000);
+  for (const hourAt of eachOperaHour(from, hourEndBound)) {
+    if (hourAt.getTime() > startOfOperaHour(now).getTime()) break;
+    const periodEnd = new Date(hourAt.getTime() + 3600_000);
     const end = periodEnd > now ? now : periodEnd;
-    await computeAndSaveBucket("hour", bucketAt, end);
+    if (end.getTime() <= hourAt.getTime()) continue;
+    await computeAndSaveBucket("hour", hourAt, end, config);
   }
+
+  const dayFrom = startOfOperaDay(from);
+  const todayStart = startOfOperaDay(now);
+  const dayEndBound = new Date(todayStart.getTime() + 86_400_000);
+  for (const dayAt of eachOperaDay(dayFrom, dayEndBound)) {
+    const dayEnd = new Date(dayAt.getTime() + 86_400_000);
+    await computeAndSaveBucket(
+      "day",
+      dayAt,
+      dayAt.getTime() === todayStart.getTime() ? now : dayEnd,
+      config,
+    );
+  }
+
+  for (const monthAt of eachOperaMonth(dayFrom, dayEndBound)) {
+    const { end: monthEnd } = operaMonthRange(monthAt);
+    await computeAndSaveBucket("month", monthAt, monthEnd, config);
+  }
+
+  logger.info("能源彙總重建完成");
+  return { from, to };
 }
 
-async function backfillRecentDays(days = 7) {
-  const now = new Date();
-  for (let i = 1; i <= days; i++) {
-    const bucketAt = new Date(
-      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i, 0, 0, 0, 0),
-    );
-    const periodEnd = new Date(bucketAt.getTime() + 24 * 60 * 60 * 1000);
-    await computeAndSaveBucket("day", bucketAt, periodEnd);
-  }
+/** 重建本月（費率變更後） */
+async function rebuildCurrentMonth(now = new Date()) {
+  return rebuildAggregates({ from: startOfOperaMonth(now), to: now });
 }
 
 async function queryAggregated({ deviceIds, bucketType, startTime, endTime }) {
@@ -258,51 +322,41 @@ async function queryAggregated({ deviceIds, bucketType, startTime, endTime }) {
   return rows || [];
 }
 
-/**
- * 由 raw 計算 hour delta（API fallback）
- */
 async function computeHourDeltasFromRaw(deviceId, startTime, endTime) {
   const start = new Date(startTime);
   const end = new Date(endTime);
   const out = [];
-  let cursor = new Date(
-    Date.UTC(
-      start.getUTCFullYear(),
-      start.getUTCMonth(),
-      start.getUTCDate(),
-      start.getUTCHours(),
-      0,
-      0,
-      0,
-    ),
-  );
   const { config } = await energySettingsService.getSettings();
-  while (cursor < end) {
-    const periodEnd = new Date(cursor.getTime() + 3600 * 1000);
-    const deltas = await computeDeltaForDevice(deviceId, cursor, periodEnd > end ? end : periodEnd);
+  for (const cursor of eachOperaHour(start, end)) {
+    const periodEnd = new Date(cursor.getTime() + 3600_000);
+    const sliceEnd = periodEnd > end ? end : periodEnd;
+    const deltas = await computeDeltaForDevice(deviceId, cursor, sliceEnd);
     if (deltas.delta_energy_kwh != null || deltas.delta_water_m3 != null) {
       const band = classifyTouBand(cursor, config.electricity_tariff);
       out.push({
         device_id: deviceId,
         bucket_type: "hour",
         bucket_at: cursor,
-        ...deltas,
+        delta_energy_kwh: deltas.delta_energy_kwh,
+        delta_water_m3: deltas.delta_water_m3,
+        max_power_kw: deltas.max_power_kw,
+        max_demand_kw: deltas.max_demand_kw,
         tou_peak_kwh: band === "peak" ? deltas.delta_energy_kwh : 0,
         tou_semi_peak_kwh: band === "semi_peak" ? deltas.delta_energy_kwh : 0,
         tou_off_peak_kwh: band === "off_peak" ? deltas.delta_energy_kwh : 0,
       });
     }
-    cursor = periodEnd;
   }
   return out;
 }
 
 module.exports = {
+  computeDeltaForDevice,
   computeAndSaveHour,
   upsertPartialCurrentHour,
   computeAndSaveDay,
-  backfillTodayHours,
-  backfillRecentDays,
+  rebuildAggregates,
+  rebuildCurrentMonth,
   queryAggregated,
   computeHourDeltasFromRaw,
 };

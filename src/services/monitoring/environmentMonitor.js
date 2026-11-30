@@ -358,6 +358,9 @@ async function checkEnvironmentLocations() {
               {
                 name: location.location_name,
                 zone_name: location.zone_name,
+                locationId: location.location_id,
+                zoneId: location.zone_id,
+                systemId: location.system_id,
               },
             );
           } else {
@@ -395,6 +398,9 @@ async function checkEnvironmentLocations() {
               await checkAndResolveThresholds(location.system_id, sensorData, {
                 name: location.location_name,
                 zone_name: location.zone_name,
+                locationId: location.location_id,
+                zoneId: location.zone_id,
+                systemId: location.system_id,
               });
             }
           }
@@ -634,8 +640,19 @@ async function checkAndResolveThresholds(systemId, sensorData, locationInfo) {
       null, // 不限定 dimension_key，先抓全部 active threshold
     );
 
-    // 按參數分組規則（每個參數只匹配最嚴重的規則）
-    const parameterRules = alertRuleService.groupRulesByParameter(rules);
+    const scope = {
+      systemId: Number(locationInfo?.systemId ?? systemId),
+      locationId: Number(locationInfo?.locationId),
+      zoneId: Number(locationInfo?.zoneId),
+    };
+
+    // 先依地點／區域篩選適用規則，再按參數分組
+    const scopedRules = alertRuleService.filterAndSortRulesForScope(rules, scope);
+    if (!scopedRules.length) {
+      await resolveAllThresholdAlerts(systemId);
+      return;
+    }
+    const parameterRules = alertRuleService.groupRulesByParameter(scopedRules);
 
     // 記錄每個參數的當前狀態
     const parameterExceededStatus = new Map(); // parameter -> { exceeded: boolean, matchedRule: rule|null }
@@ -649,17 +666,19 @@ async function checkAndResolveThresholds(systemId, sensorData, locationInfo) {
         continue;
       }
 
-      // 按嚴重程度排序，匹配第一個（最嚴重）
+      // 優先序：system > location > zone > 全域，再嚴重度，再較新 id
+      const orderedRules = [...paramRules].sort(
+        alertRuleService.compareRulesBySpecificity,
+      );
       let matchedRule = null;
       let thresholdExceeded = false;
 
-      for (const rule of paramRules) {
+      for (const rule of orderedRules) {
         const config = rule.condition_config;
         if (alertRuleService.evaluateThreshold(config, value)) {
-          // 匹配到規則
           thresholdExceeded = true;
           matchedRule = rule;
-          break; // 只使用最嚴重的規則
+          break;
         }
       }
 

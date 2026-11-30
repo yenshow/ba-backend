@@ -1,117 +1,229 @@
 /**
- * 警報狀態 CAS：並行 resolve 只寫入一筆 recovered 事件。
- *
- *   node tests/alerts/alertStatusCorrectness.verify.js
- *   或 npm run test:alert-status-correctness
- *
- * disposable source_id；結束後刪除。
+ * Run against a freshly initialized disposable database:
+ * node tests/alerts/alertStatusCorrectness.verify.js <test-database>
  */
 const assert = require("node:assert/strict");
-const path = require("path");
-const dotenv = require("dotenv");
+const { randomUUID } = require("node:crypto");
+const { setTimeout: delay } = require("node:timers/promises");
 
-dotenv.config({
-  path: process.env.ENV_FILE || path.resolve(__dirname, "../../.env"),
-  quiet: true,
-});
+const testDatabase = process.argv[2];
+if (!testDatabase) throw new Error("Pass the name of a disposable test database");
+process.env.DB_NAME = testDatabase;
 
 const db = require("../../src/database/db");
+const modbus = require("../../src/services/devices/modbusBatchService");
+const deviceConfig = require("../../src/services/devices/modbusDeviceConfig");
+const mailer = require("../../src/services/notifications/mailer");
+const operationalEvents = require("../../src/services/operationalEvents/operationalEventHooks");
+
+const writes = [];
+const emails = [];
+let failNextWrite = false;
+deviceConfig.resolveModbusDeviceConfig = async () => ({});
+modbus.writeCoilValues = async (_address, value) => {
+  writes.push(value);
+  if (!failNextWrite) return true;
+  failNextWrite = false;
+  return false;
+};
+mailer.sendSmtpMailAndClose = async (_smtp, mail) => { emails.push(mail); };
+operationalEvents.recordControlWriteEvent = async () => {};
+
 const alertService = require("../../src/services/alerts/alertService");
+const { processPendingAlertActions } = require("../../src/services/alerts/alertActionJobs");
+const {
+  processLinkagesForNewAlert,
+  resumePendingLinkageJobs,
+} = require("../../src/services/alerts/alertLinkageService");
+const { processActiveAlertEmailResends } = require("../../src/services/alerts/alertEmailNotifier");
+const { closeAlertsForDailyRollover } = require("../../src/services/alerts/alertStatusStore");
 
-const TEST_SOURCE_ID = 999991;
-const TEST_SOURCE = "device";
-const TEST_TYPE = "offline";
-const TEST_DIM = "offline:verify-cas";
+const SOURCE_ID = 999991;
+const prefix = randomUUID();
+const key = (suffix) => `${prefix}:${suffix}`;
 
-const cleanup = async () => {
-  await db.query(
-    `DELETE FROM alerts
-     WHERE source = ?
-       AND source_id = ?
-       AND dimension_key = ?`,
-    [TEST_SOURCE, TEST_SOURCE_ID, TEST_DIM],
+async function insertAlert(dimension, status, updatedAt, ruleId = null) {
+  const [alert] = await db.query(
+    `INSERT INTO alerts (source, source_id, alert_type, dimension_key, severity, message,
+                         status, updated_at, rule_id)
+     VALUES ('device', ?, 'offline', ?, 'warning', ?, ?::alert_status,
+             COALESCE(?::timestamp, LOCALTIMESTAMP), ?)
+     RETURNING *`,
+    [SOURCE_ID, dimension, dimension, status, updatedAt ?? null, ruleId],
   );
-};
+  return alert;
+}
 
-const insertAlert = async (status) => {
-  const rows = await db.query(
-    `INSERT INTO alerts (
-       source, source_id, alert_type, dimension_key, severity, message, status
-     ) VALUES (
-       ?::alert_source, ?, ?::alert_type, ?, 'warning'::alert_severity, ?, ?::alert_status
-     )
-     RETURNING id, status`,
-    [
-      TEST_SOURCE,
-      TEST_SOURCE_ID,
-      TEST_TYPE,
-      TEST_DIM,
-      "verify-cas disposable alert",
-      status,
-    ],
-  );
-  return rows[0];
-};
-
-const run = async () => {
-  await cleanup();
-
-  const active = await insertAlert("active");
-  const results = await Promise.allSettled([
-    alertService.updateAlertStatus(
-      TEST_SOURCE_ID,
-      TEST_SOURCE,
-      TEST_TYPE,
-      alertService.ALERT_STATUS.RESOLVED,
-      null,
-      { dimensionKey: TEST_DIM, reason: "recovered" },
-    ),
-    alertService.updateAlertStatus(
-      TEST_SOURCE_ID,
-      TEST_SOURCE,
-      TEST_TYPE,
-      alertService.ALERT_STATUS.RESOLVED,
-      null,
-      { dimensionKey: TEST_DIM, reason: "recovered" },
-    ),
-  ]);
-
-  const fulfilled = results.filter((r) => r.status === "fulfilled");
-  const rejected = results.filter((r) => r.status === "rejected");
-  assert.equal(fulfilled.length, 1);
-  assert.equal(rejected.length, 1);
-  assert.match(String(rejected[0].reason?.message || ""), /未找到可更新的警報/);
-  assert.equal(fulfilled[0].value, 1);
-
-  const after = await db.query(`SELECT status FROM alerts WHERE id = ?`, [
-    active.id,
-  ]);
-  assert.equal(after[0].status, "resolved");
-
-  const ev = await db.query(
-    `SELECT COUNT(*)::int AS n, array_agg(payload->>'reason') AS reasons
-     FROM alert_events WHERE alert_id = ? AND event_type = 'resolved'`,
-    [active.id],
-  );
-  assert.equal(ev[0].n, 1);
-  assert.deepEqual(ev[0].reasons, ["recovered"]);
-
-  await cleanup();
-  console.log("alertStatusCorrectness.verify.js: OK");
-};
-
-run()
-  .then(async () => {
-    await db.close();
-    process.exit(0);
-  })
-  .catch(async (err) => {
-    console.error(err);
-    try {
-      await cleanup();
-    } catch (_) {}
-    try {
-      await db.close();
-    } catch (_) {}
-    process.exit(1);
+async function checkCursorAndRollover() {
+  const stamp = "2026-11-30 05:00:00.123456";
+  const first = await insertAlert(key("cursor-active"), "active", stamp);
+  const second = await insertAlert(key("cursor-ignored"), "ignored", stamp);
+  const request = { source_id: SOURCE_ID, limit: 1 };
+  const page = await alertService.getAlerts({
+    ...request, after_id: 0, after_updated_at: "2026-11-30T00:00:00",
   });
+  assert.deepEqual(page.nextCursor, { afterUpdatedAt: "2026-11-30T05:00:00.123456", afterId: first.id });
+  const next = await alertService.getAlerts({
+    ...request, after_id: page.nextCursor.afterId, after_updated_at: page.nextCursor.afterUpdatedAt,
+  });
+  assert.deepEqual(next.alerts.map((a) => a.id), [second.id]);
+  assert.equal(next.total, 2);
+  assert.match(next.asOf, /\.\d{6}[+-]\d{2}:\d{2}$/);
+
+  const cutoff = await closeAlertsForDailyRollover();
+  assert.deepEqual(cutoff.closedAlerts.map((a) => a.id), [first.id, second.id]);
+  const jobs = await db.query(
+    `SELECT e.payload->>'reason' AS reason, j.action FROM alert_events e
+     JOIN alert_action_jobs j ON j.alert_event_id = e.id
+     WHERE e.alert_id IN (?, ?) ORDER BY e.alert_id`,
+    [first.id, second.id],
+  );
+  assert.deepEqual(jobs.map((j) => [j.reason, j.action]), [
+    ["daily_rollover", "rollover_do"], ["daily_rollover_ignored", "rollover_do"],
+  ]);
+}
+
+async function checkSeverityAndLinkage(warningRule, criticalRule) {
+  const [device] = await db.query(
+    `INSERT INTO devices (name, model_id, type_code)
+     SELECT ?, id, 'controller' FROM device_models ORDER BY id LIMIT 1 RETURNING id`,
+    [key("mock-do")],
+  );
+  await db.query(
+    "INSERT INTO alert_linkages (rule_id, do_device_id, do_address) VALUES (?, ?, 1)",
+    [criticalRule, device.id],
+  );
+
+  const dimension = key("incident");
+  const base = { source: "device", source_id: SOURCE_ID, alert_type: "offline", dimension_key: dimension };
+  const created = await alertService.createAlert({
+    ...base, severity: "warning", message: "warning", rule_id: warningRule,
+  });
+  const critical = await alertService.createAlert({
+    ...base, severity: "critical", message: "critical", rule_id: criticalRule,
+  });
+  const lessSevere = await alertService.createAlert({
+    ...base, severity: "warning", message: "different warning", rule_id: warningRule,
+  });
+  assert.equal(created.id, critical.id);
+  assert.equal(lessSevere.rule_id, criticalRule);
+  assert.equal(lessSevere.severity, "critical");
+  assert.equal(lessSevere.message, "critical");
+  await processPendingAlertActions();
+  assert.deepEqual(writes, [true]);
+
+  const jobGroups = await db.query(
+    `SELECT e.event_type, j.rule_id, count(*)::int AS n
+     FROM alert_events e JOIN alert_action_jobs j ON j.alert_event_id = e.id
+     WHERE e.alert_id = ? GROUP BY e.id, j.rule_id ORDER BY e.id`,
+    [created.id],
+  );
+  assert.deepEqual(jobGroups.map((j) => [j.event_type, j.rule_id, j.n]), [
+    ["updated", criticalRule, 1],
+  ]);
+
+  const resolve = () => alertService.updateAlertStatus(
+    SOURCE_ID, "device", "offline", "resolved", null,
+    { dimensionKey: dimension, reason: "recovered" },
+  );
+  const results = await Promise.allSettled([resolve(), resolve()]);
+  assert.deepEqual(results.map((r) => r.status).sort(), ["fulfilled", "rejected"]);
+  const [resolved] = await db.query(
+    `SELECT count(*)::int AS n FROM alert_events
+     WHERE alert_id = ? AND event_type = 'resolved' AND payload->>'reason' = 'recovered'`,
+    [created.id],
+  );
+  assert.equal(resolved.n, 1);
+  await processPendingAlertActions();
+  assert.deepEqual(writes, [true, false]);
+  const late = await processLinkagesForNewAlert(critical);
+  assert.equal(late.processed, 0);
+  assert.deepEqual(writes, [true, false]);
+
+  await db.query("UPDATE alert_linkages SET auto_off_seconds = 120 WHERE rule_id = ?", [criticalRule]);
+  const sharedFirst = await insertAlert(key("shared-first"), "active", null, criticalRule);
+  const sharedSecond = await insertAlert(key("shared-second"), "active", null, criticalRule);
+  await processLinkagesForNewAlert(sharedFirst);
+  await processLinkagesForNewAlert(sharedSecond);
+  const writesBeforeRevert = writes.length;
+  const makeDue = async (alertId) => {
+    await db.query("UPDATE alert_linkage_jobs SET due_at = clock_timestamp() WHERE alert_id = ?", [alertId]);
+    await resumePendingLinkageJobs();
+  };
+  await makeDue(sharedFirst.id);
+  assert.equal(writes.length, writesBeforeRevert);
+  const [firstJob] = await db.query("SELECT status FROM alert_linkage_jobs WHERE alert_id = ?", [sharedFirst.id]);
+  assert.equal(firstJob.status, "superseded");
+  await makeDue(sharedSecond.id);
+  assert.deepEqual(writes.slice(writesBeforeRevert), [false]);
+
+  await db.query("UPDATE alert_linkages SET auto_off_seconds = NULL WHERE rule_id = ?", [criticalRule]);
+  failNextWrite = true;
+  const retry = await alertService.createAlert({
+    ...base, dimension_key: key("retry"), severity: "critical",
+    message: "retry", rule_id: criticalRule,
+  });
+  await processPendingAlertActions();
+  const [failed] = await db.query(
+    `SELECT j.* FROM alert_action_jobs j
+     JOIN alert_events e ON e.id = j.alert_event_id WHERE e.alert_id = ? AND j.action = 'do'`,
+    [retry.id],
+  );
+  assert.equal(failed.attempts, 1);
+  assert.equal(failed.finished_at, null);
+  assert.ok(failed.last_error);
+  await db.query("UPDATE alert_action_jobs SET due_at = clock_timestamp() WHERE id = ?", [failed.id]);
+  await processPendingAlertActions();
+  const [completed] = await db.query("SELECT * FROM alert_action_jobs WHERE id = ?", [failed.id]);
+  assert.equal(completed.attempts, 2);
+  assert.ok(completed.finished_at);
+}
+
+async function checkEmailBatch(ruleId) {
+  await db.query(
+    `INSERT INTO alert_email_subscriptions (rule_id, enabled, repeat_max_send_count, to_emails)
+     VALUES (?, TRUE, 1, ARRAY['alerts@example.invalid'])`,
+    [ruleId],
+  );
+  const rows = await db.query(
+    `INSERT INTO alerts (source, source_id, alert_type, dimension_key, severity, message, rule_id)
+     SELECT 'device', ?, 'offline', ? || n, 'warning', n::text, ?
+     FROM generate_series(1,51) n RETURNING id`,
+    [SOURCE_ID, key("email-"), ruleId],
+  );
+  await db.query(
+    `INSERT INTO alert_email_send_state (alert_id, rule_id, send_count, last_sent_at)
+     SELECT unnest(?::integer[]), ?, 1, LOCALTIMESTAMP`,
+    [rows.slice(0, 50).map((a) => a.id), ruleId],
+  );
+  assert.equal((await processActiveAlertEmailResends()).processed, 1);
+  assert.equal(emails.length, 1);
+  assert.match(emails[0].text, /訊息：\n51/);
+  assert.equal((await processActiveAlertEmailResends()).processed, 0);
+
+  const incident = await alertService.createAlert({
+    source: "device", source_id: SOURCE_ID, alert_type: "offline",
+    dimension_key: key("email-only"), severity: "warning", message: "email-only", rule_id: ruleId,
+  });
+  await processPendingAlertActions();
+  const jobs = await db.query(
+    `SELECT j.action FROM alert_action_jobs j
+     JOIN alert_events e ON e.id = j.alert_event_id WHERE e.alert_id = ?`,
+    [incident.id],
+  );
+  assert.deepEqual(jobs.map((job) => job.action), ["email"]);
+}
+
+async function run() {
+  const [warning, critical, email] = await db.query("SELECT id FROM alert_rules ORDER BY id LIMIT 3");
+  await checkCursorAndRollover();
+  await checkSeverityAndLinkage(warning.id, critical.id);
+  await checkEmailBatch(email.id);
+  await delay(600); // The alert-count broadcast uses a 500 ms debounce.
+  console.log("Alert integration verification passed");
+}
+
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(() => db.close());

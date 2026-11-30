@@ -12,6 +12,7 @@ const deviceConnectivityService = require("../devices/deviceConnectivityService"
 const {
   processActiveAlertEmailResends,
 } = require("../alerts/alertEmailNotifier");
+const { processPendingAlertActions } = require("../alerts/alertActionJobs");
 const {
   FAST_POLL_MS,
   STANDARD_POLL_MS,
@@ -23,6 +24,7 @@ const {
 const TASK_IDS = {
   deviceConnectivity: "platform:device_connectivity",
   alertEmailResend: "platform:alert_email_resend",
+  alertActions: "platform:alert_actions",
   diDo: "platform:di_do",
 };
 
@@ -67,6 +69,15 @@ const monitoringTaskRegistry = [
     requiresAnyFeature: DI_DO_ALERT_FEATURE_KEYS,
     taskFunction: checkDiDoAlerts,
     options: fixedIntervalOptions(FAST_POLL_MS),
+  },
+  {
+    taskId: TASK_IDS.alertActions,
+    systemName: "警報工作佇列",
+    taskFunction: async () => {
+      await processPendingAlertActions();
+      return { nextIntervalMs: STANDARD_POLL_MS };
+    },
+    options: fixedIntervalOptions(STANDARD_POLL_MS),
   },
   {
     taskId: TASK_IDS.alertEmailResend,

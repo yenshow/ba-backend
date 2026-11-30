@@ -3,7 +3,6 @@ const router = express.Router();
 const {
   authenticate,
   requirePermission,
-  requireEnergyReportFullIfScoped,
 } = require("../middleware/authMiddleware");
 const { disableHttpCache } = require("../middleware/common");
 const asyncHandler = require("../utils/asyncHandler");
@@ -14,6 +13,11 @@ const energyReadingsService = require("../services/energy/energyReadingsService"
 const energyAggregationService = require("../services/energy/energyAggregationService");
 const energyNotificationService = require("../services/energy/energyNotificationService");
 const config = require("../config");
+const C = require("../utils/apiErrorCodes");
+const { throwApiError } = require("../utils/apiErrors");
+
+const READINGS_MAX_RANGE_MS = 31 * 24 * 3600_000;
+const READINGS_MAX_LIMIT = 2000;
 
 router.use(authenticate, requirePermission("system.energy"));
 
@@ -87,6 +91,7 @@ router.get(
 
 router.get(
   "/dashboard/metering",
+  requirePermission("system.energy.report.full"),
   disableHttpCache,
   asyncHandler(async (_req, res) => {
     res.sendSuccess(await energyDashboardService.getMetering());
@@ -129,11 +134,11 @@ if (!config.isProduction) {
 
 router.get(
   "/usage/aggregated",
-  requireEnergyReportFullIfScoped(),
+  requirePermission("system.energy.report.full"),
   disableHttpCache,
   asyncHandler(async (req, res) => {
-    const { config } = await energySettingsService.getSettings();
-    let deviceIds = config.include_device_ids;
+    const { config: energyConfig } = await energySettingsService.getSettings();
+    let deviceIds = energyConfig.include_device_ids;
     if (req.query.deviceId) {
       deviceIds = [parseInt(req.query.deviceId, 10)];
     }
@@ -142,6 +147,14 @@ router.get(
     const endTime = req.query.endTime || new Date().toISOString();
     if (!startTime) {
       return res.sendSuccess({ readings: [], meta: { source: "aggregated" } });
+    }
+    const startMs = new Date(startTime).getTime();
+    const endMs = new Date(endTime).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      throwApiError(C.VALIDATION_CUSTOM, "startTime／endTime 無效");
+    }
+    if (endMs - startMs > READINGS_MAX_RANGE_MS) {
+      throwApiError(C.VALIDATION_CUSTOM, "查詢區間不可超過 31 天");
     }
     let rows = await energyAggregationService.queryAggregated({
       deviceIds,
@@ -176,21 +189,41 @@ router.get(
         maxPowerKw: r.max_power_kw,
         maxDemandKw: r.max_demand_kw,
       })),
-      meta: { source },
+      meta: {
+        source,
+        reportScope: String(req.query.reportScope || "full"),
+      },
     });
   }),
 );
 
 router.get(
   "/readings",
-  requireEnergyReportFullIfScoped(),
+  requirePermission("system.energy.report.full"),
   disableHttpCache,
   asyncHandler(async (req, res) => {
+    const startTime = req.query.startTime;
+    const endTime = req.query.endTime;
+    if (!startTime || !endTime) {
+      throwApiError(C.VALIDATION_CUSTOM, "readings 需同時提供 startTime 與 endTime");
+    }
+    const startMs = new Date(startTime).getTime();
+    const endMs = new Date(endTime).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      throwApiError(C.VALIDATION_CUSTOM, "startTime／endTime 無效");
+    }
+    if (endMs - startMs > READINGS_MAX_RANGE_MS) {
+      throwApiError(C.VALIDATION_CUSTOM, "查詢區間不可超過 31 天");
+    }
+    const limit = Math.min(
+      Math.max(parseInt(req.query.limit, 10) || 500, 1),
+      READINGS_MAX_LIMIT,
+    );
     const rows = await energyReadingsService.listReadings({
       deviceId: req.query.deviceId,
-      startTime: req.query.startTime,
-      endTime: req.query.endTime,
-      limit: req.query.limit,
+      startTime,
+      endTime,
+      limit,
       order: req.query.order,
     });
     res.sendSuccess({

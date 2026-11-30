@@ -771,6 +771,73 @@ async function ensureIntercomLocationSystemType(pool) {
   }
 }
 
+/** 既有庫：警報連動復歸工作佇列 */
+async function ensureAlertActionJobsTable(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS alert_action_jobs (
+      id BIGSERIAL PRIMARY KEY,
+      alert_event_id BIGINT NOT NULL REFERENCES alert_events(id) ON DELETE CASCADE,
+      rule_id INTEGER,
+      action VARCHAR(20) NOT NULL CHECK (action IN (
+        'do', 'access_door', 'sip_ring', 'elevator_call', 'email', 'resolve_do', 'rollover_do'
+      )),
+      due_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      finished_at TIMESTAMPTZ,
+      last_error TEXT,
+      UNIQUE (alert_event_id, action)
+    );
+    CREATE INDEX IF NOT EXISTS idx_alert_action_jobs_pending
+      ON alert_action_jobs(due_at, id) WHERE finished_at IS NULL;
+  `);
+}
+
+async function ensureAlertLinkageJobsTable(pool) {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS alert_linkage_jobs (
+      id BIGSERIAL PRIMARY KEY,
+      trigger_execution_id BIGINT NOT NULL REFERENCES alert_linkage_executions(id) ON DELETE CASCADE,
+      alert_id INTEGER REFERENCES alerts(id) ON DELETE SET NULL,
+      linkage_id INTEGER NOT NULL REFERENCES alert_linkages(id) ON DELETE CASCADE,
+      do_device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+      do_address INTEGER,
+      asserted_value BOOLEAN NOT NULL,
+      revert_value BOOLEAN NOT NULL,
+      due_at TIMESTAMPTZ NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'succeeded', 'superseded', 'failed')),
+      reason VARCHAR(30) NOT NULL
+        CHECK (reason IN ('auto_off', 'resolve', 'rollover')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_alert_linkage_jobs_due
+      ON alert_linkage_jobs(status, due_at);
+    CREATE INDEX IF NOT EXISTS idx_alert_linkage_jobs_do
+      ON alert_linkage_jobs(do_device_id, do_address, due_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_linkage_jobs_trigger_open
+      ON alert_linkage_jobs(trigger_execution_id)
+      WHERE status IN ('pending', 'failed');
+  `);
+  await pool.query(`
+    DO $$
+    BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'alert_linkage_jobs'
+          AND column_name = 'due_at' AND data_type = 'timestamp without time zone'
+      ) THEN
+        ALTER TABLE alert_linkage_jobs ALTER COLUMN due_at TYPE TIMESTAMPTZ
+          USING due_at AT TIME ZONE 'UTC';
+      END IF;
+    END $$;
+  `);
+}
+
 /** 既有庫：警報電梯呼梯連動表（location_ids 空＝全部電梯地點） */
 async function ensureAlertElevatorCallLinkagesTable(pool) {
   await pool.query(`
@@ -1553,6 +1620,8 @@ async function applySchemaPatches(pool) {
   await ensureAlertCameraLinkageNvrTrackIds(pool);
   await ensureAlertSipRingLinkagesTable(pool);
   await ensureAlertElevatorCallLinkagesTable(pool);
+  await ensureAlertLinkageJobsTable(pool);
+  await ensureAlertActionJobsTable(pool);
   await ensureIsapiFaceContrastEventsTable(pool);
   await ensurePdaScanEventsTable(pool);
   await ensureGarmentTables(pool);
@@ -1593,6 +1662,8 @@ module.exports = {
   ensureAlertCameraLinkageNvrTrackIds,
   ensureAlertSipRingLinkagesTable,
   ensureAlertElevatorCallLinkagesTable,
+  ensureAlertLinkageJobsTable,
+  ensureAlertActionJobsTable,
   ensureIsapiFaceContrastEventsTable,
   ensurePdaScanEventsTable,
   ensureGarmentTables,

@@ -393,7 +393,7 @@ async function getSourceInfoByType(systemId, systemType) {
     const result = await db.query(
       `SELECT ls.id, ls.system_type,
               (ls.system_config->'device_ids'->>0) as device_id,
-              l.name, l.zone_id, z.name as zone_name
+              l.id as location_id, l.name, l.zone_id, z.name as zone_name
        FROM active_location_systems ls
        INNER JOIN active_locations l ON ls.location_id = l.id
        INNER JOIN active_zones z ON l.zone_id = z.id
@@ -996,31 +996,11 @@ async function loadLocationSystemScope(systemKey, sourceId) {
 }
 
 function ruleAppliesToScope(rule, scope) {
-  if (!rule || !scope) return false;
-  const t = String(rule.target_type ?? "").trim().toLowerCase();
-  const tid = rule.target_id != null ? Number(rule.target_id) : null;
-  if (!t) return true; // 全域
-  if (!Number.isFinite(tid)) return false;
-  if (t === "location") return Number(scope.locationId) === tid;
-  if (t === "zone") return Number(scope.zoneId) === tid;
-  if (t === "system") return Number(scope.systemId) === tid;
-  return true;
+  return require("./alertRuleService").ruleAppliesToScope(rule, scope);
 }
 
-function ruleSpecificityScore(rule) {
-  const t = String(rule?.target_type ?? "").trim().toLowerCase();
-  if (t === "location") return 3;
-  if (t === "zone") return 2;
-  if (!t) return 1;
-  return 1;
-}
-
-function severityRank(sev) {
-  const s = String(sev || "").trim().toLowerCase();
-  if (s === "critical") return 3;
-  if (s === "error") return 2;
-  if (s === "warning") return 1;
-  return 0;
+function compareRulesBySpecificity(a, b) {
+  return require("./alertRuleService").compareRulesBySpecificity(a, b);
 }
 
 // ========== 規則 bit 告警 ==========
@@ -1070,16 +1050,8 @@ async function recordRuleBitStateAlarm(
     );
   }
 
-  // 優先：location > zone > global，再看 severity，最後 id 新者優先
-  candidates.sort((a, b) => {
-    const sa = ruleSpecificityScore(a);
-    const sb = ruleSpecificityScore(b);
-    if (sa !== sb) return sb - sa;
-    const ra = severityRank(a.severity);
-    const rb = severityRank(b.severity);
-    if (ra !== rb) return rb - ra;
-    return Number(b.id || 0) - Number(a.id || 0);
-  });
+  // 優先：system > location > zone > global，再看 severity，最後 id 新者優先
+  candidates.sort(compareRulesBySpecificity);
   const rule = candidates[0];
 
   const dimensionKey =
@@ -1168,15 +1140,7 @@ async function clearRuleBitStateAlarm(
     );
   }
 
-  candidates.sort((a, b) => {
-    const sa = ruleSpecificityScore(a);
-    const sb = ruleSpecificityScore(b);
-    if (sa !== sb) return sb - sa;
-    const ra = severityRank(a.severity);
-    const rb = severityRank(b.severity);
-    if (ra !== rb) return rb - ra;
-    return Number(b.id || 0) - Number(a.id || 0);
-  });
+  candidates.sort(compareRulesBySpecificity);
   const rule = candidates[0];
 
   const dimensionKey =
@@ -1235,9 +1199,14 @@ async function recordManualAlarm(systemKey, sourceId, options = {}) {
   let message = "";
   try {
     const alertRuleService = require("./alertRuleService");
+    const scopes = await alertRuleService.resolveScopesForAlertSource(
+      config.source,
+      sourceId,
+    );
     const rule = await alertRuleService.getErrorCountRule(
       config.source,
       alertService.ALERT_TYPES.ERROR,
+      scopes,
     );
     if (rule) {
       message = await alertRuleService.renderRuleMessage(rule, {

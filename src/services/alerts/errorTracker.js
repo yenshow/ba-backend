@@ -20,21 +20,31 @@ const { throwApiError } = require("../../utils/apiErrors");
  */
 
 /**
- * 規則快取（error_count 只會用到 source+alertType 這一維）
+ * 規則快取（error_count：依 source+alertType 快取清單，再依範圍挑選）
  * 目的：避免 recordError 每次都查 DB，但仍能在「剛更新規則」後很快生效。
  */
 const errorCountRuleCache = new Map();
 const ERROR_RULE_CACHE_TTL_MS = 1_000;
 
-async function getCachedErrorCountRule(source, alertType) {
+async function getCachedErrorCountRules(source, alertType) {
   const key = `${String(source)}:${String(alertType)}`;
   const cached = errorCountRuleCache.get(key);
   if (cached && Date.now() - cached.ts < ERROR_RULE_CACHE_TTL_MS) {
-    return cached.rule;
+    return cached.rules;
   }
-  const rule = await alertRuleService.getErrorCountRule(source, alertType);
-  errorCountRuleCache.set(key, { rule: rule || null, ts: Date.now() });
-  return rule || null;
+  const rules = await alertRuleService.getErrorCountRules(source, alertType);
+  errorCountRuleCache.set(key, { rules: rules || [], ts: Date.now() });
+  return rules || [];
+}
+
+async function pickErrorCountRuleForSource(source, sourceId, alertType) {
+  const rules = await getCachedErrorCountRules(source, alertType);
+  if (!rules.length) return null;
+  const scopes = await alertRuleService.resolveScopesForAlertSource(
+    source,
+    sourceId,
+  );
+  return alertRuleService.pickMostSpecificRule(rules, scopes);
 }
 
 /**
@@ -84,8 +94,8 @@ async function recordErrorDetailed(
       };
     }
 
-    // 2. 必須有啟用的 error_count 規則才計數／建警報（無規則則不寫入 error_tracking、不發送）
-    const rule = await getCachedErrorCountRule(source, alertType);
+    // 2. 必須有適用於此範圍的 error_count 規則才計數／建警報（無規則則不寫入 error_tracking、不發送）
+    const rule = await pickErrorCountRuleForSource(source, sourceId, alertType);
     if (!rule) {
       trackerLogger.debug("無啟用的錯誤次數規則，略過計數與警報", {
         source,

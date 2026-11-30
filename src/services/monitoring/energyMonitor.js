@@ -7,6 +7,7 @@ const deviceLoggingConfig = require("../devices/deviceLoggingConfig");
 const energySettingsService = require("../energy/energySettingsService");
 const energyReadingsService = require("../energy/energyReadingsService");
 const energyAlertEvaluator = require("../energy/energyAlertEvaluator");
+const { computeStationDemand } = require("../energy/energyDemandService");
 const websocketService = require("../websocket/websocketService");
 const logger = require("../../utils/logger").createLogger("energyMonitor");
 const {
@@ -145,12 +146,9 @@ async function checkEnergyMeters() {
     [includeIds],
   );
 
-  let totalPower = 0;
-  let totalDemand = 0;
-  let hasDemand = false;
-  let hasPowerSample = false;
   const now = Date.now();
   const latestByDeviceId = new Map();
+  const liveSamples = new Map();
 
   const latestRows = await energyReadingsService.getLatestReadings(includeIds);
   for (const row of latestRows || []) {
@@ -203,14 +201,12 @@ async function checkEnergyMeters() {
           });
         }
       }
-      if (typeof data.active_power === "number") {
-        totalPower += data.active_power;
-        hasPowerSample = true;
-      }
-      if (typeof data.demand === "number") {
-        totalDemand += data.demand;
-        hasDemand = true;
-      }
+      liveSamples.set(device.id, {
+        demand: typeof data.demand === "number" ? data.demand : undefined,
+        active_power:
+          typeof data.active_power === "number" ? data.active_power : undefined,
+        recordedAt: new Date(now),
+      });
     } else {
       await energyAlertEvaluator.evaluateReadingJump({
         deviceId: device.id,
@@ -240,13 +236,15 @@ async function checkEnergyMeters() {
     await energyAlertEvaluator.disableAllDeviceEnergyAlerts(removedIds);
   }
 
-  const hasSample = hasDemand || hasPowerSample;
-  const demandKw = hasDemand ? totalDemand : hasPowerSample ? totalPower : null;
+  const stationDemand = await computeStationDemand(includeIds, {
+    now: new Date(now),
+    liveSamples,
+  });
 
   await energyAlertEvaluator.syncContractDemandAlerts({
-    demandKw,
+    demandKw: stationDemand.demandKw,
     contractKw: config.contract_capacity_kw,
-    hasSample,
+    hasSample: stationDemand.hasSample,
   });
 
   await energyAlertEvaluator.syncMeterStaleAlerts({

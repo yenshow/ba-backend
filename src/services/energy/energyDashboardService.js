@@ -10,56 +10,14 @@ const {
   getEnergyUsageSystemLabel,
   DEFAULT_USAGE_SYSTEM_KEY,
 } = require("../../constants/energyUsageSystemCatalog");
+const { calcReferenceElectricityCost } = require("./energyReferenceBill");
 const {
-  calcReferenceElectricityCost,
-  combineStationPf,
-} = require("./energyReferenceBill");
-const { normalizePfToPercent } = require("./powerFactorBillAdjustment");
-
-function startOfLocalDayUtc() {
-  const now = new Date();
-  const local = new Date(now.getTime() + 8 * 3600 * 1000);
-  const startLocal = Date.UTC(
-    local.getUTCFullYear(),
-    local.getUTCMonth(),
-    local.getUTCDate(),
-    0,
-    0,
-    0,
-    0,
-  );
-  return new Date(startLocal - 8 * 3600 * 1000);
-}
-
-function startOfLocalMonthUtc() {
-  const now = new Date();
-  const local = new Date(now.getTime() + 8 * 3600 * 1000);
-  const startLocal = Date.UTC(
-    local.getUTCFullYear(),
-    local.getUTCMonth(),
-    1,
-    0,
-    0,
-    0,
-    0,
-  );
-  return new Date(startLocal - 8 * 3600 * 1000);
-}
-
-/** Asia/Taipei 當前整點起點（UTC Date） */
-function startOfLocalHourUtc(now = new Date()) {
-  const local = new Date(now.getTime() + 8 * 3600 * 1000);
-  const startLocal = Date.UTC(
-    local.getUTCFullYear(),
-    local.getUTCMonth(),
-    local.getUTCDate(),
-    local.getUTCHours(),
-    0,
-    0,
-    0,
-  );
-  return new Date(startLocal - 8 * 3600 * 1000);
-}
+  startOfOperaDay,
+  startOfOperaMonth,
+  startOfOperaYear,
+  startOfOperaHour,
+} = require("../../utils/energyTime");
+const { computeStationDemand } = require("./energyDemandService");
 
 /**
  * 趨勢圖只顯示「已結束」的桶，避免當前進行中小時／日看起來像驟降。
@@ -68,53 +26,14 @@ function startOfLocalHourUtc(now = new Date()) {
 function dropIncompleteBuckets(series, bucketType, now = new Date()) {
   if (!Array.isArray(series) || series.length === 0) return series;
   let cutoffMs = null;
-  if (bucketType === "hour") cutoffMs = startOfLocalHourUtc(now).getTime();
-  else if (bucketType === "day") cutoffMs = startOfLocalDayUtc().getTime();
+  if (bucketType === "hour") cutoffMs = startOfOperaHour(now).getTime();
+  else if (bucketType === "day") cutoffMs = startOfOperaDay().getTime();
   else return series;
   return series.filter((p) => new Date(p.timestamp).getTime() < cutoffMs);
 }
 
 function sumField(rows, field) {
   return rows.reduce((acc, r) => acc + (Number(r[field]) || 0), 0);
-}
-
-async function listElectricityDeviceIds(ids) {
-  if (!ids.length) return [];
-  const devices = await db.query(
-    `SELECT d.id, dm.config AS model_config
-     FROM active_devices d
-     LEFT JOIN device_models dm ON dm.id = d.model_id
-     WHERE d.id = ANY($1::int[])`,
-    [ids],
-  );
-  return (devices || [])
-    .filter((d) => parseDeviceConfig(d.model_config).meterKind === "electricity")
-    .map((d) => d.id);
-}
-
-async function resolveMonthStationPf(electricityIds, monthEnergyRows, monthStart, now) {
-  if (!electricityIds.length) {
-    return { pfPercent: null, sampleDeviceCount: 0 };
-  }
-  const pfRows = await energyReadingsService.getDeviceAvgPowerFactor(
-    electricityIds,
-    monthStart,
-    now,
-  );
-  const kwhByDevice = new Map();
-  for (const r of monthEnergyRows || []) {
-    const id = Number(r.device_id);
-    if (!Number.isFinite(id)) continue;
-    kwhByDevice.set(
-      id,
-      (kwhByDevice.get(id) || 0) + (Number(r.delta_energy_kwh) || 0),
-    );
-  }
-  const list = (pfRows || []).map((row) => ({
-    deviceId: Number(row.device_id),
-    pfPercent: normalizePfToPercent(row.avg_pf),
-  }));
-  return combineStationPf(list, kwhByDevice);
 }
 
 async function loadAgg(deviceIds, bucketType, start, end) {
@@ -143,38 +62,19 @@ async function getDashboardSummary() {
   const { config } = await energySettingsService.getSettings();
   const ids = config.include_device_ids || [];
   const now = new Date();
-  const dayStart = startOfLocalDayUtc();
-  const monthStart = startOfLocalMonthUtc();
+  const dayStart = startOfOperaDay();
+  const monthStart = startOfOperaMonth();
 
   const dayAgg = await loadAgg(ids, "hour", dayStart, now);
-  const monthAgg = await loadAgg(ids, "day", monthStart, now);
+  // 本月參考電／水費：一律用 hour 桶（可依目前 tariff 重分類；避免 day+hour 混加雙計）
+  const monthHourAgg = await loadAgg(ids, "hour", monthStart, now);
+  const monthEnergyRows = monthHourAgg.rows;
 
   const todayEnergy = sumField(dayAgg.rows, "delta_energy_kwh");
   const todayWater = sumField(dayAgg.rows, "delta_water_m3");
-  // 本月：既有 day 桶（不含今日）+ 今日 hour 桶，避免 day job 尚未寫入導致少算今日
-  let monthEnergyRows;
-  if (monthAgg.rows.length > 0) {
-    const priorDays = monthAgg.rows.filter(
-      (r) => new Date(r.bucket_at).getTime() < dayStart.getTime(),
-    );
-    monthEnergyRows = [...priorDays, ...dayAgg.rows];
-  } else {
-    monthEnergyRows = (await loadAgg(ids, "hour", monthStart, now)).rows;
-  }
 
-  const latest = await energyReadingsService.getLatestReadings(ids);
-  let totalPower = 0;
-  let totalDemand = 0;
-  let hasDemand = false;
-  for (const r of latest) {
-    const data = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
-    if (typeof data?.active_power === "number") totalPower += data.active_power;
-    if (typeof data?.demand === "number") {
-      totalDemand += data.demand;
-      hasDemand = true;
-    }
-  }
-  const demandKw = hasDemand ? totalDemand : totalPower;
+  const stationDemand = await computeStationDemand(ids, { now });
+  const demandKw = stationDemand.demandKw;
   const contract = Number(config.contract_capacity_kw) || 0;
   const stages = config.load_shed_stages || [];
   const stage3 = stages.find((s) => Number(s.level) === 3);
@@ -182,22 +82,15 @@ async function getDashboardSummary() {
     (a, b) => Number(b.level) - Number(a.level),
   )[0];
   const overPct = Number(stage3?.threshold_pct) || Number(highest?.threshold_pct) || 100;
-  const overContract = contract > 0 && demandKw >= (contract * overPct) / 100;
+  const overContract =
+    contract > 0 &&
+    demandKw != null &&
+    demandKw >= (contract * overPct) / 100;
   const demandAlertEnabled = stages.some((s) => s.enabled !== false);
 
-  const electricityIds = await listElectricityDeviceIds(ids);
-  const stationPf = await resolveMonthStationPf(
-    electricityIds,
-    monthEnergyRows,
-    monthStart,
-    now,
-  );
   const elecCost = calcReferenceElectricityCost(
     monthEnergyRows,
     config.electricity_tariff,
-    config.power_factor_adjustment,
-    stationPf.pfPercent,
-    stationPf.sampleDeviceCount,
   );
   const monthWater = sumField(monthEnergyRows, "delta_water_m3");
   const waterCost = {
@@ -212,14 +105,18 @@ async function getDashboardSummary() {
     todayEnergyKwh: Math.round(todayEnergy * 1000) / 1000,
     todayWaterM3: Math.round(todayWater * 1000) / 1000,
     contractCapacityKw: contract,
-    currentDemandKw: Math.round(demandKw * 1000) / 1000,
-    currentPowerKw: Math.round(totalPower * 1000) / 1000,
+    currentDemandKw: demandKw,
+    currentPowerKw: stationDemand.powerKw,
+    demandSampledAt: stationDemand.sampledAt,
+    demandCoverage: stationDemand.coverage,
+    demandStale: stationDemand.stale,
+    demandSource: stationDemand.source,
     overContract,
     demandAlertEnabled,
     monthElectricityCost: elecCost,
     monthWaterCost: waterCost,
     includedDeviceCount: ids.length,
-    meta: { daySource: dayAgg.source, monthSource: monthAgg.source },
+    meta: { daySource: dayAgg.source, monthSource: monthHourAgg.source },
   };
 }
 
@@ -230,23 +127,20 @@ async function getTrends(range = "day") {
   const ids = config.include_device_ids || [];
   const now = new Date();
   let bucketType = "hour";
-  let start = startOfLocalDayUtc();
+  let start = startOfOperaDay();
 
   if (normalized === "day") {
     bucketType = "hour";
-    start = startOfLocalDayUtc();
+    start = startOfOperaDay();
   } else if (normalized === "week") {
     bucketType = "day";
-    start = new Date(startOfLocalDayUtc().getTime() - 6 * 24 * 3600 * 1000);
+    start = new Date(startOfOperaDay().getTime() - 6 * 24 * 3600 * 1000);
   } else if (normalized === "month") {
     bucketType = "day";
-    start = startOfLocalMonthUtc();
+    start = startOfOperaMonth();
   } else if (normalized === "year") {
     bucketType = "month";
-    const local = new Date(now.getTime() + 8 * 3600 * 1000);
-    start = new Date(
-      Date.UTC(local.getUTCFullYear(), 0, 1, 0, 0, 0, 0) - 8 * 3600 * 1000,
-    );
+    start = startOfOperaYear(now);
   }
 
   const { rows, source } = await loadAgg(ids, bucketType, start, now);
@@ -313,7 +207,7 @@ async function loadTodayDeviceEnergy(ids) {
   );
   const electricityIds = electricityDevices.map((d) => d.id);
 
-  const dayStart = startOfLocalDayUtc();
+  const dayStart = startOfOperaDay();
   const { rows } = await loadAgg(electricityIds, "hour", dayStart, new Date());
 
   const byDevice = new Map();

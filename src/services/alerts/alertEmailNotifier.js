@@ -69,7 +69,7 @@ const sendAlertEmail = async ({ sub, toEmails, alert }) => {
   );
 };
 
-async function notifyNewAlertByEmail(alert) {
+async function notifyNewAlertByEmail(alert, { throwOnFailure = false } = {}) {
   const alertId = Number(alert?.id);
   const ruleId = Number(alert?.rule_id);
   if (!Number.isInteger(alertId) || alertId <= 0) return;
@@ -115,46 +115,36 @@ async function notifyNewAlertByEmail(alert) {
 
       // 同 rule_id 全域節流：任意兩封成功信最短間隔
       const throttleRows = await tq(
-        `SELECT last_success_sent_at
+        `SELECT last_success_sent_at + make_interval(secs => ?) > LOCALTIMESTAMP AS cooling_down
          FROM alert_email_rule_throttle
          WHERE rule_id = ?
          LIMIT 1`,
-        [ruleId],
+        [minInterval, ruleId],
       );
-      const lastRuleSentAt = throttleRows?.[0]?.last_success_sent_at
-        ? new Date(throttleRows[0].last_success_sent_at)
-        : null;
-      if (lastRuleSentAt) {
-        const diffMs = Date.now() - lastRuleSentAt.getTime();
-        if (diffMs >= 0 && diffMs < minInterval * 1000) {
-          return;
-        }
-      }
+      if (throttleRows[0]?.cooling_down) return;
 
-      // alert_id + rule_id 追蹤（即便目前只在 create 時寄一次，仍保留計數/上限）
+      // 每筆警報與規則共用寄送上限。
       const stateRows = await tq(
-        `SELECT send_count, last_sent_at
+        `SELECT send_count, last_sent_at + make_interval(secs => ?) > LOCALTIMESTAMP AS cooling_down
          FROM alert_email_send_state
          WHERE alert_id = ? AND rule_id = ?
          LIMIT 1`,
-        [alertId, ruleId],
+        [minInterval, alertId, ruleId],
       );
       const sendCount = toInt(stateRows?.[0]?.send_count, 0);
       if (sendCount >= maxCount) {
         return;
       }
-      const lastSentAt = stateRows?.[0]?.last_sent_at
-        ? new Date(stateRows[0].last_sent_at)
-        : null;
-      if (lastSentAt) {
-        const diffMs = Date.now() - lastSentAt.getTime();
-        if (diffMs >= 0 && diffMs < minInterval * 1000) {
-          return;
-        }
-      }
+      if (stateRows[0]?.cooling_down) return;
+
+      const [currentAlert] = await tq(
+        `SELECT * FROM alerts WHERE id = ? AND rule_id = ? AND status = 'active'`,
+        [alertId, ruleId],
+      );
+      if (!currentAlert) return;
 
       // 寄信（持有 advisory lock；失敗則 transaction rollback，不更新狀態）
-      await sendAlertEmail({ sub, toEmails, alert });
+      await sendAlertEmail({ sub, toEmails, alert: currentAlert });
 
       // upsert send_state
       await tq(
@@ -189,6 +179,7 @@ async function notifyNewAlertByEmail(alert) {
       });
     });
   } catch (err) {
+    if (throwOnFailure) throw err;
     mailLogger.warn("Email 通知寄送失敗（不影響警報流程）", {
       alertId,
       ruleId,
@@ -216,9 +207,18 @@ async function processActiveAlertEmailResends({ limit = 50 } = {}) {
       FROM alerts a
       JOIN alert_email_subscriptions s
         ON s.rule_id = a.rule_id AND s.enabled = TRUE
+      LEFT JOIN alert_email_send_state st
+        ON st.alert_id = a.id AND st.rule_id = a.rule_id
+      LEFT JOIN alert_email_rule_throttle throttle ON throttle.rule_id = a.rule_id
       WHERE a.status = 'active'::alert_status
-        AND a.rule_id IS NOT NULL
-      ORDER BY a.created_at ASC, a.id ASC
+        AND cardinality(s.to_emails) > 0
+        AND COALESCE(st.send_count, 0) < s.repeat_max_send_count
+        AND (st.last_sent_at IS NULL OR
+          st.last_sent_at + make_interval(secs => s.repeat_min_interval_seconds) <= LOCALTIMESTAMP)
+        AND (throttle.last_success_sent_at IS NULL OR
+          throttle.last_success_sent_at + make_interval(secs => s.repeat_min_interval_seconds) <= LOCALTIMESTAMP)
+      ORDER BY (st.send_count IS NULL) DESC, st.last_sent_at ASC NULLS FIRST,
+               a.created_at ASC, a.id ASC
       LIMIT ?
       `,
       [safeLimit],

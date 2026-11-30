@@ -77,6 +77,7 @@ const externalIntegrationSchedulers = require("./services/externalIntegration/ex
 const {
   startAlertDailyRolloverScheduler,
 } = require("./services/alerts/alertRolloverScheduler");
+const alertLinkageService = require("./services/alerts/alertLinkageService");
 const isupListenService = require("./services/pda/isupListenService");
 
 const app = express();
@@ -336,6 +337,12 @@ async function startServer() {
 
     global.__alertRolloverStop = startAlertDailyRolloverScheduler();
     serverLogger.info("警報日界線排程已啟用（依 runtime 營運設定）");
+
+    void alertLinkageService.resumePendingLinkageJobs().then((r) => {
+      if (r?.openJobs > 0) {
+        serverLogger.info("警報連動復歸工作已恢復", r);
+      }
+    });
 
     global.__externalSyncHandle = externalIntegrationSchedulers.startExternalSync();
     global.__recordExportHandle = externalIntegrationSchedulers.startRecordExport();
