@@ -10,7 +10,7 @@ const loginFailureBuckets = new Map();
 
 const WINDOW_MS = config.rateLimit?.windowMs ?? 15 * 60 * 1000;
 const LOGIN_MAX_FAILED = 10;
-const API_MAX = config.rateLimit?.max ?? 3000;
+const API_MAX = config.rateLimit?.max ?? 5000;
 const RATE_LIMIT_LOG_COOLDOWN_MS = 30_000;
 
 /** @type {Map<string, number>} */

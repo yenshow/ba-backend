@@ -32,6 +32,10 @@ const {
 const PAGE_SIZE = 30;
 const MAX_PAGES = 10;
 const MAX_CATCHUP_SPAN = PAGE_SIZE * MAX_PAGES;
+/** heartbeat 無 hint：首批後最多再續撈輪數（合計約 1500 序號） */
+const MAX_HEARTBEAT_EXTRA_ROUNDS = 4;
+/** 跨設備補收同時執行上限（即時寫入不走此閘） */
+const CATCHUP_MAX_CONCURRENT = 4;
 const scheduler = createDebouncedScheduler(DEFAULT_DEBOUNCE_MS);
 
 /** @type {Map<number, number>} 程序內水位快取（DB 為 SSOT） */
@@ -39,6 +43,10 @@ const serialWatermark = new Map();
 
 /** @type {Map<number, number>} debounce 期間累積的最大 hint */
 const pendingHintSerial = new Map();
+
+let catchupInflight = 0;
+/** @type {Array<() => void>} */
+const catchupWaitQueue = [];
 
 function noteSerialSeen(deviceId, serial) {
   const id = Number(deviceId);
@@ -105,6 +113,84 @@ async function maybeAttachPicture(client, eventId, payload) {
   if (pic) await attachPictureToEvent(eventId, pic);
 }
 
+async function withCatchupSlot(fn) {
+  if (catchupInflight >= CATCHUP_MAX_CONCURRENT) {
+    await new Promise((resolve) => {
+      catchupWaitQueue.push(resolve);
+    });
+  }
+  catchupInflight += 1;
+  try {
+    return await fn();
+  } finally {
+    catchupInflight -= 1;
+    const next = catchupWaitQueue.shift();
+    if (next) next();
+  }
+}
+
+/**
+ * @returns {Promise<{ matched: number, inserted: number, maxSerialInBatch: number|null }>}
+ */
+async function ingestCatchupSpan(
+  client,
+  {
+    deviceId,
+    deviceIp,
+    beginSerialNo,
+    endSerialNo,
+    hintSerialNo = null,
+  },
+) {
+  const items = await fetchBySerial(client, { beginSerialNo, endSerialNo });
+  let inserted = 0;
+  let maxSerialInBatch = null;
+  for (const item of items) {
+    const payload = toAcsEventPayload(item);
+    if (!isProcessableEvent(payload)) continue;
+    const serial = parseSerialNo(payload.serialNo);
+    if (serial == null) continue;
+    if (serial < beginSerialNo) continue;
+    if (hintSerialNo != null && serial > hintSerialNo) continue;
+    maxSerialInBatch =
+      maxSerialInBatch == null ? serial : Math.max(maxSerialInBatch, serial);
+
+    const eventTimeIso =
+      item.time != null
+        ? String(item.time)
+        : item.dateTime != null
+          ? String(item.dateTime)
+          : new Date().toISOString();
+    // live＋catchup 同序號：既有列則略過寫入（可補圖）
+    const existing = await findExistingAccessEvent(deviceId, payload);
+    noteSerialSeen(deviceId, serial);
+    if (existing.id != null) {
+      if (!existing.hasPicture) {
+        await maybeAttachPicture(client, existing.id, payload);
+      }
+      continue;
+    }
+    const result = await persistIsapiEvent({
+      deviceId,
+      deviceIp: deviceIp || "",
+      eventTime: eventTimeIso,
+      eventType: "AccessControllerEvent",
+      payload: { ...payload, catchup: true },
+    });
+    if (result?.inserted && result.id != null) {
+      inserted += 1;
+      await maybeAttachPicture(client, result.id, payload);
+    }
+  }
+  return { matched: items.length, inserted, maxSerialInBatch };
+}
+
+function shouldContinueHeartbeatRound({ matched, maxSerialInBatch, endSerialNo }) {
+  if (matched <= 0) return false;
+  if (matched >= MAX_CATCHUP_SPAN) return true;
+  return maxSerialInBatch != null && maxSerialInBatch >= endSerialNo;
+}
+
 /**
  * @param {{ deviceId: number, deviceIp?: string, hintSerialNo?: number|null }} options
  */
@@ -126,73 +212,78 @@ async function runCatchup(options) {
     last = hintSerialNo;
   }
 
+  const { client } = await accessControlService.getDeviceAndClient(deviceId);
+
   /**
    * 有 hint（訂閱驗證事件）：回掃 hint 前一段，補齊漏推（當前事件可能已寫入抬高水位）。
-   * 無 hint（heartbeat）：從水位 +1 往後撈。
+   * 無 hint（heartbeat）：從水位 +1 往後撈，必要時跨批續撈。
    */
-  let beginSerialNo;
-  let endSerialNo;
   if (hintSerialNo != null) {
-    beginSerialNo = Math.max(0, hintSerialNo - MAX_CATCHUP_SPAN + 1);
-    endSerialNo = hintSerialNo;
-  } else if (last != null) {
-    beginSerialNo = last + 1;
-    endSerialNo = beginSerialNo + MAX_CATCHUP_SPAN - 1;
-  } else {
-    beginSerialNo = 0;
-    endSerialNo = MAX_CATCHUP_SPAN - 1;
-  }
-
-  const { client } = await accessControlService.getDeviceAndClient(deviceId);
-  const items = await fetchBySerial(client, { beginSerialNo, endSerialNo });
-  let inserted = 0;
-  for (const item of items) {
-    const payload = toAcsEventPayload(item);
-    if (!isProcessableEvent(payload)) continue;
-    const serial = parseSerialNo(payload.serialNo);
-    if (serial == null) continue;
-    if (serial < beginSerialNo) continue;
-    if (hintSerialNo != null && serial > hintSerialNo) continue;
-
-    const eventTimeIso =
-      item.time != null
-        ? String(item.time)
-        : item.dateTime != null
-          ? String(item.dateTime)
-          : new Date().toISOString();
-    const existing = await findExistingAccessEvent(deviceId, payload);
-    noteSerialSeen(deviceId, serial);
-    if (existing.id != null) {
-      if (!existing.hasPicture) {
-        await maybeAttachPicture(client, existing.id, payload);
-      }
-      continue;
-    }
-    const result = await persistIsapiEvent({
+    const beginSerialNo = Math.max(0, hintSerialNo - MAX_CATCHUP_SPAN + 1);
+    const endSerialNo = hintSerialNo;
+    const span = await ingestCatchupSpan(client, {
       deviceId,
       deviceIp: options.deviceIp || "",
-      eventTime: eventTimeIso,
-      eventType: "AccessControllerEvent",
-      payload: { ...payload, catchup: true },
-    });
-    if (result?.inserted && result.id != null) {
-      inserted += 1;
-      await maybeAttachPicture(client, result.id, payload);
-    }
-  }
-
-  if (hintSerialNo != null) noteSerialSeen(deviceId, hintSerialNo);
-
-  if (inserted > 0) {
-    logger.info("門禁事件 serialNo 補齊完成", {
-      deviceId,
       beginSerialNo,
       endSerialNo,
-      matched: items.length,
-      inserted,
+      hintSerialNo,
+    });
+    noteSerialSeen(deviceId, hintSerialNo);
+    if (span.inserted > 0) {
+      logger.info("門禁事件 serialNo 補齊完成", {
+        deviceId,
+        beginSerialNo,
+        endSerialNo,
+        matched: span.matched,
+        inserted: span.inserted,
+        rounds: 1,
+      });
+    }
+    return { matched: span.matched, inserted: span.inserted };
+  }
+
+  let beginSerialNo = last != null ? last + 1 : 0;
+  let endSerialNo = beginSerialNo + MAX_CATCHUP_SPAN - 1;
+  let totalMatched = 0;
+  let totalInserted = 0;
+  let rounds = 0;
+
+  for (let round = 0; round <= MAX_HEARTBEAT_EXTRA_ROUNDS; round += 1) {
+    rounds += 1;
+    const span = await ingestCatchupSpan(client, {
+      deviceId,
+      deviceIp: options.deviceIp || "",
+      beginSerialNo,
+      endSerialNo,
+      hintSerialNo: null,
+    });
+    totalMatched += span.matched;
+    totalInserted += span.inserted;
+
+    if (
+      !shouldContinueHeartbeatRound({
+        matched: span.matched,
+        maxSerialInBatch: span.maxSerialInBatch,
+        endSerialNo,
+      })
+    ) {
+      break;
+    }
+    const nextBegin =
+      span.maxSerialInBatch != null ? span.maxSerialInBatch + 1 : endSerialNo + 1;
+    beginSerialNo = nextBegin;
+    endSerialNo = beginSerialNo + MAX_CATCHUP_SPAN - 1;
+  }
+
+  if (totalInserted > 0) {
+    logger.info("門禁事件 serialNo 補齊完成", {
+      deviceId,
+      matched: totalMatched,
+      inserted: totalInserted,
+      rounds,
     });
   }
-  return { matched: items.length, inserted };
+  return { matched: totalMatched, inserted: totalInserted };
 }
 
 /**
@@ -217,15 +308,28 @@ function scheduleAccessEventCatchup(options) {
       ? pendingHintSerial.get(deviceId)
       : null;
     pendingHintSerial.delete(deviceId);
-    return runCatchup({
-      deviceId,
-      deviceIp,
-      hintSerialNo: hint,
-    }).catch((e) => {
-      logger.warn("門禁事件補齊失敗", {
-        deviceId,
-        error: e?.message || String(e),
+    // heartbeat（無 hint）：依 deviceId 錯開，避免 40 台同時開火
+    const jitterMs = hint == null ? (deviceId % 8) * 50 : 0;
+
+    const run = () =>
+      withCatchupSlot(() =>
+        runCatchup({
+          deviceId,
+          deviceIp,
+          hintSerialNo: hint,
+        }),
+      ).catch((e) => {
+        logger.warn("門禁事件補齊失敗", {
+          deviceId,
+          error: e?.message || String(e),
+        });
       });
+
+    if (jitterMs <= 0) return run();
+    return new Promise((resolve) => {
+      setTimeout(() => {
+        resolve(run());
+      }, jitterMs);
     });
   });
 }
@@ -233,4 +337,9 @@ function scheduleAccessEventCatchup(options) {
 module.exports = {
   scheduleAccessEventCatchup,
   noteSerialSeen,
+  /** @private testing */
+  shouldContinueHeartbeatRound,
+  MAX_CATCHUP_SPAN,
+  MAX_HEARTBEAT_EXTRA_ROUNDS,
+  CATCHUP_MAX_CONCURRENT,
 };

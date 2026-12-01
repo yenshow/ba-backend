@@ -43,6 +43,44 @@ const syncElevatorFloorsIfPresent = async (locations) => {
 
 const locationLogger = logger.createLogger("locationZoneOps");
 
+const emptyRollCallWriteMeta = () => ({
+  rules: [],
+  clearedFutureAssignmentCount: 0,
+  closedOpenSessionCount: 0,
+});
+
+/**
+ * roll_call 地點 payload 若帶 `rules` 陣列，於同交易整批取代時段規則（至少一筆）。
+ * 未帶 `rules` 欄位則不改規則（相容純 locations API）。
+ */
+const maybeWriteRollCallRulesInTx = async (
+  query,
+  systemTypeScope,
+  locationId,
+  location,
+  acc,
+) => {
+  if (systemTypeScope !== "roll_call") return;
+  if (!location || !Object.prototype.hasOwnProperty.call(location, "rules")) {
+    return;
+  }
+  if (!Array.isArray(location.rules)) {
+    throwApiError(C.VALIDATION_REQUIRED, "時段規則格式無效");
+  }
+  const {
+    replaceLocationRulesInTx,
+  } = require("../rollCall/rollCallService");
+  const result = await replaceLocationRulesInTx(
+    query,
+    locationId,
+    location.rules,
+  );
+  acc.rules.push(...(result.rules || []));
+  acc.clearedFutureAssignmentCount +=
+    Number(result.clearedFutureAssignmentCount) || 0;
+  acc.closedOpenSessionCount += Number(result.closedOpenSessionCount) || 0;
+};
+
 /**
  * 決定 zone update 對單一地點的動作。
  * - 既有數字 id 且在 zone 內 → update
@@ -293,6 +331,7 @@ async function createZone(zoneData, userId, options = {}) {
 
     // 如果有地點需要建立，使用事務確保一起建立
     const validLocations = getValidLocations(locations);
+    const rollCallWrite = emptyRollCallWriteMeta();
     if (validLocations.length > 0) {
       await db.transaction(async (query) => {
         const orderedLocationIds = [];
@@ -305,6 +344,13 @@ async function createZone(zoneData, userId, options = {}) {
             locationMutationOptions,
           );
           orderedLocationIds.push(nid);
+          await maybeWriteRollCallRulesInTx(
+            query,
+            systemTypeScope,
+            nid,
+            location,
+            rollCallWrite,
+          );
         }
         for (let i = 0; i < orderedLocationIds.length; i++) {
           await query(
@@ -322,6 +368,7 @@ async function createZone(zoneData, userId, options = {}) {
       merged: isMerged,
       message: isMerged ? "地點已合併到現有區域" : "區域建立成功",
       zone: zoneResult.zone,
+      ...(systemTypeScope === "roll_call" ? { rollCall: rollCallWrite } : {}),
     };
   } catch (error) {
     rethrowIfApiError(error);
@@ -381,6 +428,7 @@ async function updateZone(id, zoneData, userId, options = {}) {
 
     // 如果需要合併區域，執行合併邏輯
     if (targetZoneId) {
+      const rollCallWrite = emptyRollCallWriteMeta();
       await db.transaction(async (query) => {
         // 將當前區域的地點移動到目標區域
         if (locations !== undefined && locations.length > 0) {
@@ -388,12 +436,19 @@ async function updateZone(id, zoneData, userId, options = {}) {
 
           for (const location of validLocations) {
             // 使用 createLocationWithSystems 自動處理合併（如果地點已存在則使用現有地點）
-            await systemOps.createLocationWithSystems(
+            const resolvedId = await systemOps.createLocationWithSystems(
               query,
               targetZoneId,
               location,
               userId,
               locationMutationOptions,
+            );
+            await maybeWriteRollCallRulesInTx(
+              query,
+              systemTypeScope,
+              resolvedId,
+              location,
+              rollCallWrite,
             );
           }
         }
@@ -413,10 +468,12 @@ async function updateZone(id, zoneData, userId, options = {}) {
         merged: true,
         message: "區域已合併到現有區域",
         zone: targetZoneResult.zone,
+        ...(systemTypeScope === "roll_call" ? { rollCall: rollCallWrite } : {}),
       };
     }
 
     // 正常更新區域
+    const rollCallWrite = emptyRollCallWriteMeta();
     await db.transaction(async (query) => {
       // 更新樓層基本資訊
       const updates = [];
@@ -512,6 +569,13 @@ async function updateZone(id, zoneData, userId, options = {}) {
             updatedLocationIds.add(String(resolvedId));
           }
           orderedLocationIds.push(resolvedId);
+          await maybeWriteRollCallRulesInTx(
+            query,
+            systemTypeScope,
+            resolvedId,
+            location,
+            rollCallWrite,
+          );
         }
 
         for (let i = 0; i < orderedLocationIds.length; i++) {
@@ -542,6 +606,7 @@ async function updateZone(id, zoneData, userId, options = {}) {
       merged: false,
       message: "區域更新成功",
       zone: zoneResult.zone,
+      ...(systemTypeScope === "roll_call" ? { rollCall: rollCallWrite } : {}),
     };
   } catch (error) {
     rethrowIfApiError(error);

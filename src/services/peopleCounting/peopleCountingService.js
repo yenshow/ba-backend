@@ -615,9 +615,14 @@ async function getAllSiteLogs(options = {}) {
         siteIds.push(normalizeId(loc.id));
       }
 
+      // 各站取「足以構成全域 offset+limit」的最新列即可，避免每站拉滿 MAX
+      const perSiteLimit = Math.min(
+        ENTRY_EXIT_MAX_RECORDS,
+        Math.max(offsetNum + globalLimit, globalLimit),
+      );
       const perSiteOpts = {
         ...timeOpts,
-        limit: ENTRY_EXIT_MAX_RECORDS,
+        limit: perSiteLimit,
         offset: 0,
       };
 

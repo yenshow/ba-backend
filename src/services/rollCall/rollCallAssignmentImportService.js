@@ -170,7 +170,7 @@ const loadLocationRulesByName = async (locationId) => {
     `SELECT id, name, window_start, window_end
      FROM active_roll_call_rules
      WHERE location_id = ?
-     ORDER BY window_start, id`,
+     ORDER BY id`,
     [locationId],
   );
   const byName = new Map();

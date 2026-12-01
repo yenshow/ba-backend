@@ -15,6 +15,7 @@ const {
   resolveAccessControlEvent,
   resolveAccessStrangerDisplay,
   resolveVerifyMethodLabel,
+  resolveMaskLabel,
   shouldDisplayAccessEventPicture,
 } = require("../peopleCounting/accessControlLogLabels");
 
@@ -34,6 +35,7 @@ const DETAIL_HEADERS = [
   "出入口名稱",
   "姓名",
   "方式",
+  "口罩",
   "準確度",
   "事件",
   "時間",
@@ -207,6 +209,7 @@ function buildDetailSection(rows) {
         出入口名稱: dash(r.doorName),
         姓名: dash(r.personName),
         方式: dash(r.verifyMethod),
+        口罩: r.mask != null ? String(r.mask).trim() : "",
         準確度: formatSimilarity(r.similarity),
         事件: dash(r.eventLabel),
         時間: formatDateTimeZhTW(r.eventTime),
@@ -284,6 +287,7 @@ function transformPeopleCountingToReportFormat(
       personName: r.person_name ?? "",
       doorName,
       verifyMethod: "",
+      mask: "",
       similarity: null,
       eventLabel: eventLabelFromDirection(dir),
       direction: dir === "entry" || dir === "exit" ? dir : null,
@@ -372,6 +376,7 @@ function transformIsapiAccessEventsToReportFormat(rows, ctx = {}) {
       personName: stranger.personName,
       doorName: loc?.deviceName || r.device_ip || "",
       verifyMethod: resolveVerifyMethodLabel(payload) || "",
+      mask: resolveMaskLabel(payload) || "",
       similarity: null,
       eventLabel: stranger.eventLabel,
       direction:
@@ -459,6 +464,7 @@ function transformIsapiFaceContrastEventsToReportFormat(rows, ctx = {}) {
       personName: rawName || (isStranger ? "陌生" : "—"),
       doorName: loc?.deviceName || r.device_ip || "",
       verifyMethod: "人臉",
+      mask: "",
       similarity,
       eventLabel,
       direction:
@@ -492,6 +498,7 @@ function transformIsapiPeopleCountingToReportFormat(rows, reportOpts = {}) {
       personName: "",
       doorName: r.device_ip || "",
       verifyMethod: "",
+      mask: "",
       similarity: null,
       personKey: null,
       picturePath: "",

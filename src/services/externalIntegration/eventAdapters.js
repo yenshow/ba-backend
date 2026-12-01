@@ -8,6 +8,7 @@ const {
   extractSubEventType,
   resolveAccessControlEvent,
   resolveVerifyMethodLabel,
+  resolveMaskLabel,
   shouldDisplayAccessEventPicture,
 } = require("../peopleCounting/accessControlLogLabels");
 const { normalizeEmployeeNo } = require("../peopleCounting/helpers/entryExitStats");
@@ -356,6 +357,7 @@ const ACCESS_CONTROL_FIELD_CATALOG = [
   { key: "cardNo", label: "卡號" },
   { key: "direction", label: "進出方向" },
   { key: "verifyMethod", label: "驗證方式" },
+  { key: "mask", label: "口罩" },
 ];
 
 const DIRECTION_LABEL = {
@@ -384,6 +386,7 @@ function mapAccessControlEventToFieldValue(evt, fieldKey, fieldConfig) {
   if (fieldKey === "cardNo") return evt.cardNo ?? "";
   if (fieldKey === "direction") return formatDirectionLabel(evt.eventType);
   if (fieldKey === "verifyMethod") return evt.verifyMethod ?? "";
+  if (fieldKey === "mask") return evt.mask ?? "";
 
   const dt = evt.timestamp
     ? DateTime.fromJSDate(new Date(evt.timestamp)).setZone("Asia/Taipei")
@@ -551,6 +554,7 @@ function buildAccessControlEventDto(row, ctx) {
     exitDeviceIds: ctx.exitDeviceIds,
   });
   const verifyMethod = resolveVerifyMethodLabel(payload) ?? "";
+  const mask = resolveMaskLabel(payload) ?? "";
   const cardFromPayload = payload.cardNo != null ? String(payload.cardNo).trim() : "";
   const cardFromLadder =
     row.ladder_card_no != null ? String(row.ladder_card_no).trim() : "";
@@ -571,6 +575,7 @@ function buildAccessControlEventDto(row, ctx) {
     timestamp: row.event_time,
     eventType,
     verifyMethod,
+    mask,
     cardNo,
     deviceId: rowDeviceId,
     deviceName,

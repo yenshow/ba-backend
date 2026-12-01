@@ -38,6 +38,7 @@ function toAcsEventPayload(item) {
     userType: item.userType ?? "",
     cardType: item.cardType ?? null,
     pictureURL: item.pictureURL != null ? String(item.pictureURL) : "",
+    mask: item.mask != null ? String(item.mask).trim() : "",
   };
 }
 

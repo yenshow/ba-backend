@@ -16,6 +16,7 @@ const {
   resolveOperationalAccessSemantics,
   resolveVerifyMethodKey,
   resolveOperationalAccessResult,
+  normalizeMaskKey,
   extractSubEventType,
   extractAccessEventIdentity,
   shouldQueueAccessEventPicture,
@@ -84,6 +85,7 @@ async function persistIsapiEvent(options) {
     const action = resolveOperationalAccessSemantics(ac, {
       deviceRole: placeCtx.deviceRole,
     });
+    const maskKey = normalizeMaskKey(ac.mask);
     void operationalEventService.recordEvent({
       source: "people_counting",
       event_kind: "access",
@@ -112,6 +114,7 @@ async function persistIsapiEvent(options) {
         cardNo,
         verifyMethod: resolveVerifyMethodKey(ac),
         result: resolveOperationalAccessResult(ac),
+        ...(maskKey != null ? { mask: maskKey } : {}),
       },
     });
     void require("../security/securityAlertGate")

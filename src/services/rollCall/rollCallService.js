@@ -159,7 +159,8 @@ const listRules = async (locationId) => {
     params.push(locationId);
     sql += ` WHERE location_id = ?`;
   }
-  sql += ` ORDER BY location_id, window_start, id`;
+  // 依建立順序（id）；編輯端新增規則應接在末尾，勿依 window_start 重排
+  sql += ` ORDER BY location_id, id`;
   const rows = await db.query(sql, params);
   return (rows || []).map((row) => mapRule(row));
 };
@@ -216,50 +217,116 @@ const updateRule = async (ruleId, body) => {
   return getRuleById(ruleId);
 };
 
-const deleteRule = async (ruleId) => {
-  const rows = await db.query(
-    `UPDATE roll_call_rules SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE WHERE id = ? AND archived_at IS NULL RETURNING id`,
-    [ruleId],
+/** advisory lock 命名空間（與 locationId 組成雙 int key） */
+const ROLL_CALL_RULES_LOCK_NS = 85201401;
+
+const emptyRulesWriteSideEffects = () => ({
+  clearedFutureAssignmentCount: 0,
+  closedOpenSessionCount: 0,
+});
+
+/**
+ * 封存規則後：清未來排班、結清 open 場次（歷史 attendance 保留）。
+ * @param {Function} tx
+ * @param {number[]} ruleIds
+ */
+const applyArchivedRulesSideEffectsInTx = async (tx, ruleIds) => {
+  const ids = normalizeIds(ruleIds);
+  if (ids.length === 0) return emptyRulesWriteSideEffects();
+
+  const today = taipeiParts().date;
+  const cleared = await tx(
+    `DELETE FROM roll_call_assignments
+     WHERE rule_id = ANY(?::int[]) AND assignment_date >= ?::date
+     RETURNING id`,
+    [ids, today],
   );
-  if (!rows?.length) throwApiError(C.NOT_FOUND, "找不到規則");
-  return { id: ruleId };
+
+  const openSessions = await tx(
+    `SELECT id FROM roll_call_sessions
+     WHERE rule_id = ANY(?::int[]) AND status = 'open'`,
+    [ids],
+  );
+  const sessionIds = (openSessions || [])
+    .map((row) => Number(row.id))
+    .filter((n) => Number.isFinite(n) && n > 0);
+
+  if (sessionIds.length) {
+    await tx(
+      `UPDATE roll_call_sessions
+       SET status = 'closed', closed_at = CURRENT_TIMESTAMP
+       WHERE id = ANY(?::int[]) AND status = 'open'`,
+      [sessionIds],
+    );
+    await tx(
+      `UPDATE included_roll_call_attendance
+       SET status = 'absent'
+       WHERE session_id = ANY(?::int[]) AND status = 'pending'`,
+      [sessionIds],
+    );
+  }
+
+  return {
+    clearedFutureAssignmentCount: (cleared || []).length,
+    closedOpenSessionCount: sessionIds.length,
+  };
+};
+
+const assertLocationIsRollCallInTx = async (tx, locationId) => {
+  const rows = await tx(
+    `SELECT ls.id
+     FROM active_location_systems ls
+     WHERE ls.location_id = ? AND ls.system_type = 'roll_call'
+     LIMIT 1`,
+    [locationId],
+  );
+  if (!rows?.length) {
+    throwApiError(C.NOT_FOUND, "找不到時段簽到地點");
+  }
+};
+
+const listRulesInTx = async (tx, locationId) => {
+  const rows = await tx(
+    `SELECT * FROM active_roll_call_rules
+     WHERE location_id = ?
+     ORDER BY id`,
+    [locationId],
+  );
+  return (rows || []).map((row) => mapRule(row));
 };
 
 /**
- * 以完整清單取代某地點規則（地點表單草稿一次落庫；同一地點可多筆）。
+ * 以完整清單取代某地點規則（可掛入既有 DB transaction）。
  * body.rules: Array<{ id?, name, windowStart, windowEnd, enabled }>
- * 時段可重疊；人員分班由排班決定。
  */
-/** 同地點規則整批寫入串行，避免區域 Dialog 並行儲存互相踩踏 */
-const locationRulesWriteChains = new Map();
-
-const enqueueLocationRulesWrite = (locationId, fn) => {
-  const key = Number(locationId);
-  const prev = locationRulesWriteChains.get(key) || Promise.resolve();
-  const run = prev.then(fn, fn);
-  locationRulesWriteChains.set(
-    key,
-    run.then(
-      () => undefined,
-      () => undefined,
-    ),
+const replaceLocationRulesInTx = async (tx, locationId, rulesInput) => {
+  const id = Number(locationId);
+  if (!Number.isFinite(id) || id <= 0) {
+    throwApiError(C.VALIDATION_REQUIRED, "地點不能為空");
+  }
+  const list = Array.isArray(rulesInput) ? rulesInput : [];
+  if (list.length === 0) {
+    throwApiError(C.VALIDATION_REQUIRED, "至少需要一筆時段規則");
+  }
+  const parsed = list.map((item) =>
+    parseRuleInput({ ...item, locationId: id }),
   );
-  return run;
-};
 
-const replaceLocationRulesOnce = async (id, parsed) => {
-  await db.transaction(async (tx) => {
-    const existing = await tx(
-      `SELECT id FROM active_roll_call_rules WHERE location_id = ?`,
-      [id],
-    );
-    const existingIds = new Set(
-      (existing || [])
-        .map((row) => Number(row.id))
-        .filter((n) => Number.isFinite(n)),
-    );
-    const keepIds = new Set();
+  await tx(`SELECT pg_advisory_xact_lock(?, ?)`, [ROLL_CALL_RULES_LOCK_NS, id]);
+  await assertLocationIsRollCallInTx(tx, id);
 
+  const existing = await tx(
+    `SELECT id FROM active_roll_call_rules WHERE location_id = ? FOR UPDATE`,
+    [id],
+  );
+  const existingIds = new Set(
+    (existing || [])
+      .map((row) => Number(row.id))
+      .filter((n) => Number.isFinite(n)),
+  );
+  const keepIds = new Set();
+
+  try {
     for (const input of parsed) {
       let ruleId = input.id && existingIds.has(input.id) ? input.id : null;
       if (ruleId) {
@@ -297,11 +364,58 @@ const replaceLocationRulesOnce = async (id, parsed) => {
     }
 
     const toDelete = [...existingIds].filter((ruleId) => !keepIds.has(ruleId));
+    let sideEffects = emptyRulesWriteSideEffects();
     if (toDelete.length) {
-      await tx(`UPDATE roll_call_rules SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE WHERE id = ANY(?::int[]) AND archived_at IS NULL`, [
-        toDelete,
-      ]);
+      await tx(
+        `UPDATE roll_call_rules
+         SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE
+         WHERE id = ANY(?::int[]) AND archived_at IS NULL`,
+        [toDelete],
+      );
+      sideEffects = await applyArchivedRulesSideEffectsInTx(tx, toDelete);
     }
+
+    const rules = await listRulesInTx(tx, id);
+    return {
+      rules,
+      ...sideEffects,
+    };
+  } catch (err) {
+    if (err?.code === "23505") {
+      throwApiError(
+        C.ROLL_CALL_RULES_WRITE_CONFLICT,
+        "時段規則寫入衝突，請稍後再儲存一次",
+      );
+    }
+    throw err;
+  }
+};
+
+const deleteRule = async (ruleId) => {
+  const id = Number(ruleId);
+  if (!Number.isFinite(id) || id <= 0) {
+    throwApiError(C.NOT_FOUND, "找不到規則");
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx(
+      `SELECT id, location_id FROM active_roll_call_rules WHERE id = ? FOR UPDATE`,
+      [id],
+    );
+    if (!existing?.length) throwApiError(C.NOT_FOUND, "找不到規則");
+    const locationId = Number(existing[0].location_id);
+    await tx(`SELECT pg_advisory_xact_lock(?, ?)`, [
+      ROLL_CALL_RULES_LOCK_NS,
+      locationId,
+    ]);
+    await tx(
+      `UPDATE roll_call_rules
+       SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE
+       WHERE id = ? AND archived_at IS NULL`,
+      [id],
+    );
+    const sideEffects = await applyArchivedRulesSideEffectsInTx(tx, [id]);
+    return { id, ...sideEffects };
   });
 };
 
@@ -311,41 +425,10 @@ const replaceLocationRules = async (locationId, rulesInput) => {
     throwApiError(C.VALIDATION_REQUIRED, "地點不能為空");
   }
   await assertLocationIsRollCall(id);
-  const list = Array.isArray(rulesInput) ? rulesInput : [];
-  if (list.length === 0) {
-    throwApiError(C.VALIDATION_REQUIRED, "至少需要一筆時段規則");
-  }
-  const parsed = list.map((item) =>
-    parseRuleInput({ ...item, locationId: id }),
+  // 並發以 replaceLocationRulesInTx 內 advisory lock／FOR UPDATE 為準
+  return db.transaction(async (tx) =>
+    replaceLocationRulesInTx(tx, id, rulesInput),
   );
-
-  return enqueueLocationRulesWrite(id, async () => {
-    try {
-      await replaceLocationRulesOnce(id, parsed);
-    } catch (err) {
-      // 舊庫若仍殘留 location_id unique：清掉後重試一次
-      if (err?.code === "23505") {
-        try {
-          const {
-            dropRollCallRulesLocationUnique,
-          } = require("../../database/schemaPatches");
-          await dropRollCallRulesLocationUnique(db.pool);
-          await replaceLocationRulesOnce(id, parsed);
-        } catch (retryErr) {
-          if (retryErr?.code === "23505") {
-            throwApiError(
-              C.CONFLICT,
-              "此地點時段規則寫入衝突，請稍後再儲存一次",
-            );
-          }
-          throw retryErr;
-        }
-      } else {
-        throw err;
-      }
-    }
-    return listRules(id);
-  });
 };
 
 /**
@@ -1360,6 +1443,7 @@ module.exports = {
   updateRule,
   deleteRule,
   replaceLocationRules,
+  replaceLocationRulesInTx,
   getToday,
   resetLocationToday,
   getSession,

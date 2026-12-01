@@ -10,7 +10,12 @@ const {
 } = require("../../src/services/accessControl/isapiSubscribeService");
 const {
   resolveVerifyMethodKey,
+  normalizeMaskKey,
+  resolveMaskLabel,
 } = require("../../src/services/peopleCounting/accessControlLogLabels");
+const {
+  toAcsEventPayload,
+} = require("../../src/services/accessControl/isapiAcsEventQuery");
 
 const heartbeat = parseEventJson(`{
   "ipAddress": "192.168.2.210",
@@ -88,5 +93,49 @@ assert.equal(cardMinor.AccessControllerEvent.subEventType, 1);
 assert.equal(cardMinor.cardNo, "0521778153");
 assert.equal(isProcessableEvent(cardMinor.AccessControllerEvent), true);
 assert.equal(resolveVerifyMethodKey(cardMinor.AccessControllerEvent), "card");
+
+assert.equal(normalizeMaskKey("yes"), "yes");
+assert.equal(normalizeMaskKey("YES"), "yes");
+assert.equal(normalizeMaskKey("no"), "no");
+assert.equal(normalizeMaskKey("unknown"), null);
+assert.equal(normalizeMaskKey(""), null);
+assert.equal(normalizeMaskKey(null), null);
+assert.equal(resolveMaskLabel({ mask: "yes" }), "有");
+assert.equal(resolveMaskLabel({ mask: "no" }), "無");
+assert.equal(resolveMaskLabel({ mask: "unknown" }), null);
+assert.equal(resolveMaskLabel({}), null);
+
+const faceWithMask = parseEventJson(`{
+  "eventType": "AccessControllerEvent",
+  "dateTime": "2026-10-30T16:25:20+08:00",
+  "AccessControllerEvent": {
+    "majorEventType": 5,
+    "subEventType": 75,
+    "employeeNoString": "B0119",
+    "name": "測試",
+    "mask": "yes"
+  }
+}`);
+assert.equal(faceWithMask.AccessControllerEvent.mask, "yes");
+assert.equal(resolveMaskLabel(faceWithMask.AccessControllerEvent), "有");
+
+const catchupPayload = toAcsEventPayload({
+  major: 5,
+  minor: 75,
+  employeeNoString: "B0119",
+  name: "測試",
+  serialNo: 99,
+  mask: "no",
+});
+assert.equal(catchupPayload.mask, "no");
+assert.equal(resolveMaskLabel(catchupPayload), "無");
+const catchupUnknown = toAcsEventPayload({
+  major: 5,
+  minor: 1,
+  employeeNoString: "A1",
+  mask: "unknown",
+});
+assert.equal(catchupUnknown.mask, "unknown");
+assert.equal(resolveMaskLabel(catchupUnknown), null);
 
 console.log("parseAccessControllerEvent.test.js ok");

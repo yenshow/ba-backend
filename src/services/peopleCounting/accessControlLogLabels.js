@@ -81,6 +81,31 @@ function resolveVerifyMethodLabel(payload) {
   return VERIFY_LABEL[key] || null;
 }
 
+/**
+ * ISAPI AccessControllerEvent.mask：yes／no／unknown
+ * @param {unknown} raw
+ * @returns {"yes"|"no"|null}
+ */
+function normalizeMaskKey(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === "yes") return "yes";
+  if (s === "no") return "no";
+  return null;
+}
+
+const MASK_LABEL = { yes: "有", no: "無" };
+
+/**
+ * @param {object|null|undefined} payload
+ * @returns {"有"|"無"|null}
+ */
+function resolveMaskLabel(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const key = normalizeMaskKey(payload.mask);
+  return key ? MASK_LABEL[key] : null;
+}
+
 function trimOrNull(v) {
   if (v == null) return null;
   const s = String(v).trim();
@@ -191,6 +216,8 @@ module.exports = {
   resolveAccessStrangerDisplay,
   resolveVerifyMethodKey,
   resolveVerifyMethodLabel,
+  normalizeMaskKey,
+  resolveMaskLabel,
   resolveOperationalAccessResult,
   resolveOperationalAccessSemantics,
   resolveFaceContrastOperationalAction,

@@ -12,6 +12,7 @@ const {
   resolveAccessControlEvent,
   resolveAccessStrangerDisplay,
   resolveVerifyMethodLabel,
+  resolveMaskLabel,
   shouldDisplayAccessEventPicture,
 } = require("../accessControlLogLabels");
 const {
@@ -192,6 +193,7 @@ async function getAccessControlSiteLogs(options = {}) {
       eventType,
       eventLabel: stranger.eventLabel,
       verifyMethod: verifyMethodLabel,
+      mask: resolveMaskLabel(payload),
       timestamp: row.event_time,
       deviceScreenshotUrl: shouldDisplayAccessEventPicture(
         payload,

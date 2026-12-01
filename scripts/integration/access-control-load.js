@@ -299,6 +299,7 @@ async function main() {
     const outageAt = Date.now();
     for (const device of devices) device.stream.destroy();
     await until(() => connectedCount() === 0, 5000, "all devices disconnected");
+    // 離線序號由 heartbeat 補收；與後續 live 同 device_id+serialNo 不應雙寫
     for (const device of devices) {
       for (let i = 0; i < 3; i++) device.capture("catchup", false);
     }

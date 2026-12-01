@@ -62,11 +62,11 @@ router.put(
   "/locations/:locationId/rules",
   requirePermission("system.roll_call.location.update"),
   asyncHandler(async (req, res) => {
-    const rules = await rollCallService.replaceLocationRules(
+    const result = await rollCallService.replaceLocationRules(
       Number(req.params.locationId),
       req.body?.rules,
     );
-    res.sendSuccess({ rules });
+    res.sendSuccess(result);
   }),
 );
 
