@@ -1002,14 +1002,16 @@ async function inviteIndoorEarlyBroadcast(opts) {
 }
 
 const parseDeviceConfig = (device) => {
-  if (typeof device?.config === "string") {
+  const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
+  let raw = device?.config || {};
+  if (typeof raw === "string") {
     try {
-      return JSON.parse(device.config);
+      raw = JSON.parse(raw);
     } catch {
-      return {};
+      raw = {};
     }
   }
-  return device?.config || {};
+  return materializeDeviceConfig(raw) || {};
 };
 
 const assertIndoorDevice = (device, cfg) => {

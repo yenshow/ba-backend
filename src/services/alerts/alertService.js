@@ -985,6 +985,21 @@ async function ignoreAlerts(
   );
 }
 
+async function unignoreAlerts(sourceId, alertType, userId, source = ALERT_SOURCES.DEVICE, dimensionKey = null) {
+  const count = await updateAlertStatus(
+    sourceId, source, alertType, ALERT_STATUS.ACTIVE, userId, { dimensionKey },
+  );
+
+  if (!dimensionKey || normalizeDimensionValue(dimensionKey) === `${alertType}:default`) {
+    try {
+      await require("./errorTracker").reconcileTrackingAfterUnignore(source, sourceId, alertType);
+    } catch (error) {
+      alertLogger.warn("取消忽視後同步錯誤計數失敗", { source, sourceId, alertType, error: error.message });
+    }
+  }
+  return count;
+}
+
 /**
  * 檢查來源是否已被忽視
  * @param {string} source - 來源類型
@@ -1254,6 +1269,7 @@ module.exports = {
   updateAllAlertTypesStatus,
   resolveAlert,
   ignoreAlerts,
+  unignoreAlerts,
   unresolveAlert,
   isSourceIgnored,
   getUnresolvedAlertCount,

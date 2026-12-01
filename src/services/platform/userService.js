@@ -5,6 +5,10 @@ const config = require("../../config");
 const permissionService = require("../../access/permissionService");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
+const {
+  validateNewPassword,
+  generateTemporaryPassword,
+} = require("./passwordPolicy");
 
 /** 安裝腳本建立之平台超級管理員（bootstrap）；與一般 role=admin 管理員區分 */
 const PLATFORM_ADMIN_USERNAME = "admin";
@@ -41,19 +45,21 @@ function verifyToken(token) {
   }
 }
 
-async function getUserTokenVersion(userId) {
-  const rows = await db.query("SELECT token_version FROM active_users WHERE id = ? AND status = 'active'", [
-    userId,
-  ]);
-  if (rows.length === 0) {
-    return null;
-  }
-  return Number(rows[0].token_version) || 0;
+function mapPublicUser(row) {
+  return {
+    id: row.id,
+    username: row.username,
+    role: row.role,
+    status: row.status,
+    must_change_password: Boolean(row.must_change_password),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
 }
 
 /**
  * 驗證 JWT 內 tokenVersion 是否與 DB 一致
- * @returns {Promise<{ ok: true } | { ok: false, code: string, message: string }>}
+ * @returns {Promise<{ ok: true, mustChangePassword: boolean } | { ok: false, code: string, message: string }>}
  */
 async function verifyTokenVersion(decoded) {
   if (!decoded?.id) {
@@ -63,8 +69,11 @@ async function verifyTokenVersion(decoded) {
       message: "無效的 Token",
     };
   }
-  const dbVersion = await getUserTokenVersion(decoded.id);
-  if (dbVersion === null) {
+  const [user] = await db.query(
+    "SELECT token_version, must_change_password FROM active_users WHERE id = ? AND status = 'active'",
+    [decoded.id],
+  );
+  if (!user) {
     return {
       ok: false,
       code: C.AUTH_TOKEN_INVALID,
@@ -75,14 +84,14 @@ async function verifyTokenVersion(decoded) {
     decoded.tokenVersion !== undefined && decoded.tokenVersion !== null
       ? Number(decoded.tokenVersion)
       : 0;
-  if (tokenVersion !== dbVersion) {
+  if (tokenVersion !== (Number(user.token_version) || 0)) {
     return {
       ok: false,
       code: C.AUTH_TOKEN_REVOKED,
       message: "登入已失效，請重新登入",
     };
   }
-  return { ok: true };
+  return { ok: true, mustChangePassword: Boolean(user.must_change_password) };
 }
 
 async function revokeUserTokens(userId) {
@@ -133,9 +142,7 @@ async function createBootstrapAdminUser({ username, password }) {
   if (!username || !password) {
     throwApiError(C.USER_CREDENTIALS_REQUIRED, "username、password 為必填欄位");
   }
-  if (password.length < 6) {
-    throwApiError(C.USER_PASSWORD_TOO_SHORT, "密碼長度至少需要 6 個字元");
-  }
+  validateNewPassword(password);
 
   const existingUser = await db.query(
     "SELECT id FROM active_users WHERE username = ?",
@@ -147,14 +154,10 @@ async function createBootstrapAdminUser({ username, password }) {
 
   const passwordHash = await hashPassword(password);
   const result = await db.query(
-    "INSERT INTO users (username, password_hash, role, status) VALUES (?, ?, 'admin', 'active') RETURNING id",
+    "INSERT INTO users (username, password_hash, role, status, must_change_password) VALUES (?, ?, 'admin', 'active', TRUE) RETURNING id",
     [username, passwordHash],
   );
-  const user = await db.query(
-    "SELECT id, username, role, status, created_at, updated_at FROM active_users WHERE id = ?",
-    [result[0].id],
-  );
-  return user[0];
+  return await getUserById(result[0].id);
 }
 
 async function loginUser(credentials) {
@@ -192,6 +195,7 @@ async function loginUser(credentials) {
     username: user.username,
     role: user.role,
     status: user.status,
+    must_change_password: Boolean(user.must_change_password),
     permissions,
   };
 
@@ -213,9 +217,8 @@ async function refreshUserSession(decoded) {
     throwApiError(C.AUTH_TOKEN_INVALID, "無效的 Token", { statusCode: 401 });
   }
 
-  const versionCheck = await verifyTokenVersion(decoded);
-  if (!versionCheck.ok) {
-    throwApiError(versionCheck.code, versionCheck.message, { statusCode: 401 });
+  if (Number(decoded.tokenVersion ?? 0) !== Number(dbUser.token_version)) {
+    throwApiError(C.AUTH_TOKEN_REVOKED, "登入已失效，請重新登入", { statusCode: 401 });
   }
 
   const { codes: permissions } =
@@ -228,6 +231,7 @@ async function refreshUserSession(decoded) {
     username: dbUser.username,
     role: dbUser.role,
     status: dbUser.status,
+    must_change_password: Boolean(dbUser.must_change_password),
     permissions,
   };
 
@@ -267,8 +271,9 @@ async function getUsers(filters = {}) {
     : "created_at";
   const validOrder = order === "asc" || order === "desc" ? order : "desc";
 
-  const query = `SELECT id, username, role, status, created_at, updated_at FROM active_users ${scopedWhere} ORDER BY ${validOrderBy} ${validOrder} LIMIT ${parsedLimit} OFFSET ${parsedOffset}`;
-  const users = await db.query(query, scopedParams);
+  const query = `SELECT id, username, role, status, must_change_password, created_at, updated_at FROM active_users ${scopedWhere} ORDER BY ${validOrderBy} ${validOrder} LIMIT ${parsedLimit} OFFSET ${parsedOffset}`;
+  const rows = await db.query(query, scopedParams);
+  const users = rows.map(mapPublicUser);
   const total = (
     await db.query(`SELECT COUNT(*) as total FROM active_users ${scopedWhere}`, scopedParams)
   )[0].total;
@@ -278,13 +283,13 @@ async function getUsers(filters = {}) {
 
 async function getUserById(userId) {
   const users = await db.query(
-    "SELECT id, username, role, status, created_at, updated_at FROM active_users WHERE id = ?",
+    "SELECT id, username, role, status, must_change_password, created_at, updated_at FROM active_users WHERE id = ?",
     [userId],
   );
   if (users.length === 0) {
     throwApiError(C.USER_NOT_FOUND, "用戶不存在");
   }
-  return users[0];
+  return mapPublicUser(users[0]);
 }
 
 async function createManagedUser(creator, body) {
@@ -293,9 +298,7 @@ async function createManagedUser(creator, body) {
   if (!username || !password) {
     throwApiError(C.USER_CREDENTIALS_REQUIRED, "username、password 為必填欄位");
   }
-  if (password.length < 6) {
-    throwApiError(C.USER_PASSWORD_TOO_SHORT, "密碼長度至少需要 6 個字元");
-  }
+  validateNewPassword(password);
   validateRole(role);
 
   if (creator.role !== "admin") {
@@ -410,75 +413,83 @@ async function updateUser(userId, updateData, currentUser) {
 }
 
 function assertPasswordChangeAllowed(currentUser, targetUser) {
-  const isSelf = currentUser.id === targetUser.id;
+  const isSelf = Number(currentUser.id) === Number(targetUser.id);
 
   if (isSelf) {
-    if (isPlatformAdminUser(currentUser)) {
-      throwApiError(
-        C.USER_FORBIDDEN_PASSWORD_SELF,
-        "平台管理員無法自行變更密碼",
-      );
-    }
-    return { requireOldPassword: true };
+    return true;
   }
 
   if (currentUser.role === "admin") {
     if (isPlatformAdminUser(currentUser)) {
-      return { requireOldPassword: false };
+      return false;
     }
     if (targetUser.role === "admin") {
       throwApiError(C.USER_FORBIDDEN_PASSWORD_TARGET, "無法重設其他管理員密碼");
     }
-    return { requireOldPassword: false };
+    return false;
   }
 
   throwApiError(C.USER_FORBIDDEN_PASSWORD_OTHERS, "只能修改自己的密碼");
 }
 
+/**
+ * 自助改密：oldPassword + newPassword
+ * 管理員重設：不帶 newPassword → 核發隨機暫密並 must_change_password=true
+ */
 async function updatePassword(userId, oldPassword, newPassword, currentUser) {
-  if (!newPassword || typeof newPassword !== "string") {
-    throwApiError(C.USER_CREDENTIALS_REQUIRED, "newPassword 為必填欄位");
-  }
-  if (newPassword.length < 6) {
-    throwApiError(C.USER_PASSWORD_TOO_SHORT, "新密碼長度至少需要 6 個字元");
-  }
-
   const users = await db.query("SELECT * FROM active_users WHERE id = ?", [userId]);
   if (users.length === 0) {
     throwApiError(C.USER_NOT_FOUND, "用戶不存在");
   }
   const targetUser = users[0];
 
-  const { requireOldPassword } = assertPasswordChangeAllowed(
-    currentUser,
-    targetUser,
-  );
+  const isSelf = assertPasswordChangeAllowed(currentUser, targetUser);
+  if (!isSelf) {
+    if (newPassword !== undefined) {
+      throwApiError(
+        C.USER_CREDENTIALS_REQUIRED,
+        "管理員重設請勿自行指定新密碼；系統將核發隨機暫密",
+      );
+    }
 
-  if (requireOldPassword) {
-    if (
-      !oldPassword ||
-      typeof oldPassword !== "string" ||
-      !oldPassword.trim()
-    ) {
-      throwApiError(C.USER_OLD_PASSWORD_REQUIRED, "請提供舊密碼");
-    }
-    const isValidPassword = await verifyPassword(
-      oldPassword,
-      targetUser.password_hash,
-    );
-    if (!isValidPassword) {
-      throwApiError(C.USER_OLD_PASSWORD_INVALID, "舊密碼不正確");
-    }
+    const temporaryPassword = generateTemporaryPassword();
+    await saveChangedPassword(targetUser, temporaryPassword, true);
+
+    return {
+      message: "已重設密碼；請將暫密交給使用者並請其登入後立即變更",
+      temporaryPassword,
+      mustChangePassword: true,
+    };
   }
 
-  const passwordHash = await hashPassword(newPassword);
-  await db.query("UPDATE users SET password_hash = ? WHERE id = ?", [
-    passwordHash,
-    userId,
-  ]);
-  await revokeUserTokens(userId);
+  validateNewPassword(newPassword);
 
-  return { message: "密碼已更新" };
+  if (typeof oldPassword !== "string" || !oldPassword.length) {
+    throwApiError(C.USER_OLD_PASSWORD_REQUIRED, "請提供舊密碼");
+  }
+  if (!(await verifyPassword(oldPassword, targetUser.password_hash))) {
+    throwApiError(C.USER_OLD_PASSWORD_INVALID, "舊密碼不正確");
+  }
+  if (targetUser.must_change_password && await verifyPassword(newPassword, targetUser.password_hash)) {
+    throwApiError(C.USER_PASSWORD_COMMON, "請設定與暫密不同的新密碼");
+  }
+  await saveChangedPassword(targetUser, newPassword, false);
+  return { message: "密碼已更新", mustChangePassword: false };
+}
+
+async function saveChangedPassword(user, password, mustChangePassword) {
+  const passwordHash = await hashPassword(password);
+  const updated = await db.query(
+    `UPDATE users
+     SET password_hash = ?, must_change_password = ?, token_version = token_version + 1
+     WHERE id = ? AND archived_at IS NULL AND token_version = ?
+     RETURNING id`,
+    [passwordHash, mustChangePassword, user.id, user.token_version],
+  );
+  if (!updated.length) {
+    throwApiError(C.AUTH_TOKEN_REVOKED, "帳號狀態已變更，請重新操作", { statusCode: 401 });
+  }
+  disconnectUserSockets(user.id);
 }
 
 function disconnectUserSockets(userId) {
@@ -538,5 +549,4 @@ module.exports = {
   verifyTokenVersion,
   revokeUserTokens,
   logoutUser,
-  getUserTokenVersion,
 };

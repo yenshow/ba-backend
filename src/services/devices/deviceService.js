@@ -54,12 +54,27 @@ const parseEnabledFlag = (value, fallback = true) => {
   return fallback;
 };
 
+const {
+  sealDeviceConfigForStorage,
+  mergeDeviceConfigPassword,
+  redactDeviceConfigForApi,
+} = require("../../utils/deviceConfigCrypto");
+
 const normalizeDeviceRow = (device) => ({
   ...device,
   enabled: parseEnabledFlag(device?.enabled, true),
   type_name: getDeviceTypeName(device.type_code),
   config: parseConfig(device.config),
 });
+
+/** HTTP 回應用：遮罩 password／rtsp userinfo */
+const toApiDevice = (device) => {
+  if (!device) return device;
+  return {
+    ...device,
+    config: redactDeviceConfigForApi(device.config),
+  };
+};
 
 /**
  * 啟用狀態變更後：刷新訂閱／佈防；停用時結清警報並標 offline。
@@ -356,8 +371,10 @@ async function getDevices(filters = {}) {
     const countResult = await db.query(countQuery, countParams);
     const total = countResult[0].total;
 
-    // 解析 config JSON
-    const devicesWithConfig = devices.map((device) => normalizeDeviceRow(device));
+    // 解析 config JSON（API 列表遮罩密碼）
+    const devicesWithConfig = devices.map((device) =>
+      toApiDevice(normalizeDeviceRow(device)),
+    );
 
     return {
       devices: devicesWithConfig,
@@ -375,8 +392,8 @@ async function getDevices(filters = {}) {
   }
 }
 
-// 取得單一設備
-async function getDeviceById(id) {
+// 取得單一設備；forApi=true 時遮罩連線密碼（路由用）
+async function getDeviceById(id, { forApi = false } = {}) {
   try {
     const devices = await db.query(
       `
@@ -412,7 +429,7 @@ async function getDeviceById(id) {
     delete device.model_port;
     delete device.model_config;
 
-    return { device };
+    return { device: forApi ? toApiDevice(device) : device };
   } catch (error) {
     rethrowIfApiError(error);
     deviceLogger.error("取得設備失敗", {
@@ -606,10 +623,11 @@ async function createDevice(deviceData, userId) {
       }
     }
 
-    // 建立設備（正式環境一律啟用）
+    // 建立設備（正式環境一律啟用）；連線密碼加密後入庫
     const enabledFlag = isDeviceEnableFeatureActive()
       ? parseEnabledFlag(enabled, true)
       : true;
+    const sealedConfig = sealDeviceConfigForStorage(config);
     const result = await db.query(
       "INSERT INTO devices (name, type_code, model_id, description, config, enabled, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
       [
@@ -617,7 +635,7 @@ async function createDevice(deviceData, userId) {
         typeCode,
         model_id,
         description || null,
-        stringifyConfig(config),
+        stringifyConfig(sealedConfig),
         enabledFlag,
         userId || null,
       ],
@@ -645,8 +663,9 @@ async function createDevice(deviceData, userId) {
     }
 
     // 推送 WebSocket 事件：設備創建
+    const apiDevice = toApiDevice(deviceResult.device);
     websocketService.emitDeviceCreated({
-      device: deviceResult.device,
+      device: apiDevice,
       userId,
     });
 
@@ -662,7 +681,7 @@ async function createDevice(deviceData, userId) {
       }
     }
 
-    return deviceResult;
+    return { ...deviceResult, device: apiDevice };
   } catch (error) {
     rethrowIfApiError(error);
     deviceLogger.error("創建設備失敗", {
@@ -676,7 +695,8 @@ async function createDevice(deviceData, userId) {
 // 更新設備
 async function updateDevice(id, deviceData, userId) {
   try {
-    const { name, model_id, description, config, type_code, enabled } = deviceData;
+    const { name, model_id, description, type_code, enabled } = deviceData;
+    let { config } = deviceData;
 
     // 檢查設備是否存在
     const existing = await db.query("SELECT * FROM active_devices WHERE id = ?", [id]);
@@ -756,6 +776,8 @@ async function updateDevice(id, deviceData, userId) {
         normalizeDeviceTypeCode(type_code) || String(existingDevice.type_code || "");
 
       const existingConfig = parseConfig(existingDevice.config);
+      // 密碼留空＝沿用既有密文
+      config = mergeDeviceConfigPassword(config, existingConfig);
       const finalModelId =
         model_id !== undefined ? model_id : existingDevice.model_id;
 
@@ -934,7 +956,7 @@ async function updateDevice(id, deviceData, userId) {
       }
 
       updates.push("config = ?");
-      params.push(stringifyConfig(config));
+      params.push(stringifyConfig(sealDeviceConfigForStorage(config, existingConfig?.password)));
     }
 
     if (updates.length === 0) {
@@ -980,8 +1002,9 @@ async function updateDevice(id, deviceData, userId) {
     });
 
     // 推送設備更新事件（包含所有變更）
+    const apiDevice = toApiDevice(updatedDevice.device);
     websocketService.emitDeviceUpdated({
-      device: updatedDevice.device,
+      device: apiDevice,
       changes,
       userId,
     });
@@ -1007,7 +1030,7 @@ async function updateDevice(id, deviceData, userId) {
       }
     }
 
-    return updatedDevice;
+    return { ...updatedDevice, device: apiDevice };
   } catch (error) {
     rethrowIfApiError(error);
     deviceLogger.error("更新設備失敗", {

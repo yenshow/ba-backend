@@ -373,7 +373,9 @@ router.get(
   validateIntegers("id"),
   asyncHandler(async (req, res) => {
     const { id } = req.params;
-    const result = await deviceService.getDeviceById(parseInt(id));
+    const result = await deviceService.getDeviceById(parseInt(id), {
+      forApi: true,
+    });
     res.sendSuccess(result);
   }),
 );

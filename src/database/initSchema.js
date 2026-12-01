@@ -115,6 +115,7 @@ async function initSchema() {
 				role user_role NOT NULL DEFAULT 'user',
 				status user_status NOT NULL DEFAULT 'active',
 				token_version INTEGER NOT NULL DEFAULT 0,
+				must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
 				created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)

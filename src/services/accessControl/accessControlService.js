@@ -202,23 +202,21 @@ function applyUserInfoDefaults(userInfo) {
  * @returns {Promise<{ device, model, client }>}
  */
 async function getDeviceAndClient(deviceId) {
+  const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
   const { device } = await deviceService.getDeviceById(deviceId);
   if (device.type_code !== "access_control") {
     throw createApiError(C.ACCESS_CONTROL_NOT_DEVICE, "該設備不是門禁設備");
   }
-  if (
-    !device.config?.host ||
-    !device.config?.username ||
-    !device.config?.password
-  ) {
+  const cfg = materializeDeviceConfig(device.config || {}) || {};
+  if (!cfg.host || !cfg.username || !cfg.password) {
     throw createApiError(
       C.ACCESS_CONTROL_CONFIG_INCOMPLETE,
       "門禁設備連線設定不完整（缺少 host / username / password）",
     );
   }
-  const client = createIsapiClient(device.config);
+  const client = createIsapiClient(cfg);
   const model = device.model || {};
-  return { device, model, client };
+  return { device: { ...device, config: cfg }, model, client };
 }
 
 /**

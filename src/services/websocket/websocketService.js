@@ -185,6 +185,15 @@ function initializeWebSocket(httpServer) {
           return;
         }
 
+        if (versionCheck.mustChangePassword) {
+          socket.emit("error", {
+            code: "USER_MUST_CHANGE_PASSWORD",
+            message: "請先變更密碼後再繼續操作",
+          });
+          socket.disconnect(true);
+          return;
+        }
+
         const role = decoded.role || null;
         const result = await permissionService.getEffectivePermissionsForUser(
           decoded.id,

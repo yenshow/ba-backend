@@ -314,7 +314,7 @@ async function recordError(source, sourceId, alertType, errorMessage, metadata =
  * @param {string|Array<string>} alertTypes - 警報類型（單一或陣列）
  * @returns {Promise<boolean>} 是否成功解決至少一筆
  */
-async function resolveActiveAlerts(source, sourceId, alertTypes) {
+async function resolveActiveAlerts(source, sourceId, alertTypes, dimensionKey = null) {
   const alertService = require("./alertService");
   const types = Array.isArray(alertTypes) ? alertTypes : [alertTypes];
   let resolvedAny = false;
@@ -327,7 +327,7 @@ async function resolveActiveAlerts(source, sourceId, alertTypes) {
         type,
         alertService.ALERT_STATUS.RESOLVED,
         null,
-        { reason: "recovered" },
+        { reason: "recovered", dimensionKey },
       );
       resolvedAny = true;
     } catch (resolveError) {
@@ -568,16 +568,19 @@ async function updateErrorTracking(
  *（原 `alertService.unignoreAlerts` 內聯邏輯，集中於此）
  */
 async function reconcileTrackingAfterUnignore(source, sourceId, alertType) {
-  await db.query(
-    `UPDATE error_tracking 
-      SET alert_created = TRUE, updated_at = CURRENT_TIMESTAMP
-      WHERE source = ? AND source_id = ? AND alert_created = FALSE`,
-    [source, sourceId],
-  );
-
   const tracking = await getErrorTracking(source, sourceId, alertType);
-  if (tracking && tracking.error_count === 0) {
-    await clearError(source, sourceId, alertType);
+  if (!tracking) return;
+  if (tracking.error_count === 0) {
+    await resolveActiveAlerts(source, sourceId, alertType, `${alertType}:default`);
+    if (tracking.alert_created) {
+      await db.query(
+        `UPDATE error_tracking SET alert_created = FALSE, updated_at = CURRENT_TIMESTAMP
+         WHERE source = ? AND source_id = ? AND alert_type = ? AND error_count = 0`,
+        [source, sourceId, alertType],
+      );
+    }
+  } else if (!tracking.alert_created) {
+    await updateErrorTracking(source, sourceId, { alert_created: true }, alertType);
   }
 }
 

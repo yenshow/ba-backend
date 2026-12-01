@@ -32,6 +32,7 @@ const INTENTIONAL_EXCLUSIONS = new Set([
   "alert_events",
   "operational_events",
   "alert_linkage_executions",
+  "alert_linkage_jobs",
   "alert_email_send_state",
   "alert_email_rule_throttle",
   "person_device_sync_states",

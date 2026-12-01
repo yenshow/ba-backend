@@ -347,7 +347,8 @@ async function checkSingleDeviceConnectivity(deviceRow) {
     return { deviceId: null, ok: false, error: "deviceId 無效" };
   }
 
-  const cfg = parseConfig(deviceRow?.config) || {};
+  const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
+  const cfg = materializeDeviceConfig(parseConfig(deviceRow?.config) || {}) || {};
   const modelCfg = parseConfig(deviceRow?.model_config) || {};
   const modelPort = deviceRow?.model_port;
 

@@ -161,10 +161,9 @@ router.put(
   "/:id/password",
   authenticate,
   validateIntegers("id"),
-  validateRequired("newPassword"),
   asyncHandler(async (req, res) => {
     const userId = parseInt(req.params.id, 10);
-    const { oldPassword, newPassword } = req.body;
+    const { oldPassword, newPassword } = req.body || {};
     const result = await userService.updatePassword(
       userId,
       oldPassword,

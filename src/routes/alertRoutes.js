@@ -1,7 +1,6 @@
 const express = require("express");
 const router = express.Router();
 const alertService = require("../services/alerts/alertService");
-const alertIgnoreService = require("../services/alerts/alertIgnoreService");
 const alertRuleService = require("../services/alerts/alertRuleService");
 const alertLinkageService = require("../services/alerts/alertLinkageService");
 const alertCameraLinkageService = require("../services/alerts/alertCameraLinkageService");
@@ -1153,9 +1152,10 @@ router.post(
     const { deviceId, alertType } = req.params;
     const { source, dimension_key } = req.query; // 可選的系統來源/維度參數
 
-    const count = await alertIgnoreService.unignoreAlerts(
+    const count = await alertService.unignoreAlerts(
       parseInt(deviceId),
       alertType,
+      req.user.id,
       source, // 如果未提供，默認為 device（向後兼容）
       dimension_key || null,
     );

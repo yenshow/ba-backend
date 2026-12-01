@@ -242,7 +242,10 @@ function parseSearchMatches(xml) {
 }
 
 function resolveNvrConnection(config) {
-  const cfg = config && typeof config === "object" ? config : {};
+  const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
+  const cfg = materializeDeviceConfig(
+    config && typeof config === "object" ? config : {},
+  );
   if (cfg.is_nvr !== true) {
     throw createApiError(C.DEVICE_NOT_NVR, "此設備不是 NVR 分類攝影機");
   }

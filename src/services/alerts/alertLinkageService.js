@@ -171,6 +171,7 @@ function armJobWakeTimer(job) {
       armJobWakeTimer({ ...job, due_at: new Date(Date.now() + 5000) });
     });
   }, delay);
+  timeout.unref();
   jobWakeTimers.set(jobId, timeout);
 }
 

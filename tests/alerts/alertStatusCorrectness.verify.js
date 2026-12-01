@@ -30,6 +30,8 @@ mailer.sendSmtpMailAndClose = async (_smtp, mail) => { emails.push(mail); };
 operationalEvents.recordControlWriteEvent = async () => {};
 
 const alertService = require("../../src/services/alerts/alertService");
+const alertRules = require("../../src/services/alerts/alertRuleService");
+const { checkAndResolveThresholds } = require("../../src/services/monitoring/environmentMonitor");
 const { processPendingAlertActions } = require("../../src/services/alerts/alertActionJobs");
 const {
   processLinkagesForNewAlert,
@@ -147,7 +149,10 @@ async function checkSeverityAndLinkage(warningRule, criticalRule) {
   await processLinkagesForNewAlert(sharedSecond);
   const writesBeforeRevert = writes.length;
   const makeDue = async (alertId) => {
-    await db.query("UPDATE alert_linkage_jobs SET due_at = clock_timestamp() WHERE alert_id = ?", [alertId]);
+    await db.query(
+      "UPDATE alert_linkage_jobs SET due_at = clock_timestamp() - interval '1 second' WHERE alert_id = ?",
+      [alertId],
+    );
     await resumePendingLinkageJobs();
   };
   await makeDue(sharedFirst.id);
@@ -157,7 +162,17 @@ async function checkSeverityAndLinkage(warningRule, criticalRule) {
   await makeDue(sharedSecond.id);
   assert.deepEqual(writes.slice(writesBeforeRevert), [false]);
 
-  await db.query("UPDATE alert_linkages SET auto_off_seconds = NULL WHERE rule_id = ?", [criticalRule]);
+  const onDemand = await insertAlert(key("on-demand"), "active", null, criticalRule);
+  await processLinkagesForNewAlert(onDemand);
+  await db.query("UPDATE alert_linkages SET do_output_value = 'off' WHERE rule_id = ?", [criticalRule]);
+  const offDemand = await insertAlert(key("off-demand"), "active", null, criticalRule);
+  await processLinkagesForNewAlert(offDemand);
+  const beforeMixedRevert = writes.length;
+  await makeDue(offDemand.id);
+  assert.deepEqual(writes.slice(beforeMixedRevert), [true]);
+  await makeDue(onDemand.id);
+  await db.query("UPDATE alert_linkages SET do_output_value = 'on' WHERE rule_id = ?", [criticalRule]);
+
   failNextWrite = true;
   const retry = await alertService.createAlert({
     ...base, dimension_key: key("retry"), severity: "critical",
@@ -172,11 +187,13 @@ async function checkSeverityAndLinkage(warningRule, criticalRule) {
   assert.equal(failed.attempts, 1);
   assert.equal(failed.finished_at, null);
   assert.ok(failed.last_error);
+  assert.equal((await db.query("SELECT id FROM alert_linkage_jobs WHERE alert_id = ?", [retry.id])).length, 0);
   await db.query("UPDATE alert_action_jobs SET due_at = clock_timestamp() WHERE id = ?", [failed.id]);
   await processPendingAlertActions();
   const [completed] = await db.query("SELECT * FROM alert_action_jobs WHERE id = ?", [failed.id]);
   assert.equal(completed.attempts, 2);
   assert.ok(completed.finished_at);
+  await makeDue(retry.id);
 }
 
 async function checkEmailBatch(ruleId) {
@@ -214,11 +231,88 @@ async function checkEmailBatch(ruleId) {
   assert.deepEqual(jobs.map((job) => job.action), ["email"]);
 }
 
+async function checkEnvironmentThresholds() {
+  const source = "environment";
+  const target = { systemId: SOURCE_ID + 1, locationId: 501, zoneId: 601 };
+  const makeRule = (parameter, zoneId) => alertRules.createAlertRule({
+    source, alert_type: "threshold", severity: "warning",
+    target_type: "zone", target_id: zoneId, condition_type: "threshold",
+    condition_config: { parameter, operator: ">", value: 30 },
+  });
+  const temperature = await makeRule("temperature", target.zoneId);
+  await makeRule("humidity", target.zoneId);
+  await makeRule("pm25", target.zoneId + 1);
+  const readings = { temperature: 35, humidity: 50, pm25: 99 };
+  const activeKeys = async () => {
+    const rows = await alertService.findAllActiveAlerts(source, target.systemId, "threshold");
+    return rows.map((row) => row.dimension_key).sort();
+  };
+
+  await checkAndResolveThresholds(target.systemId, readings, target);
+  assert.deepEqual(await activeKeys(), ["threshold:humidity", "threshold:temperature"]);
+
+  alertRules.clearThresholdRulesCache(source);
+  const query = db.query;
+  db.query = (sql, params) => {
+    if (sql.includes("SELECT * FROM active_alert_rules")) {
+      throw new Error("simulated rule read failure");
+    }
+    return query(sql, params);
+  };
+  try {
+    await checkAndResolveThresholds(target.systemId, { temperature: 10, humidity: 10 }, target);
+  } finally {
+    db.query = query;
+  }
+  assert.deepEqual(await activeKeys(), ["threshold:humidity", "threshold:temperature"]);
+
+  await alertRules.updateAlertRule(temperature.id, { enabled: false });
+  await checkAndResolveThresholds(target.systemId, {}, target);
+  assert.deepEqual(await activeKeys(), ["threshold:humidity"]);
+  await checkAndResolveThresholds(target.systemId, { humidity: 15 }, target);
+  assert.deepEqual(await activeKeys(), []);
+}
+
+async function checkUnignoreTrackingScope() {
+  const sourceId = SOURCE_ID + 2;
+  const create = (dimension_key) => alertService.createAlert({
+    source: "device", source_id: sourceId, alert_type: "offline",
+    dimension_key, severity: "warning", message: "tracking scope",
+  });
+  const recovered = await create("offline:default");
+  const unrelated = await create(key("offline-other"));
+  const [actor] = await db.query(
+    "INSERT INTO users (username, password_hash) VALUES (?, ?) RETURNING id",
+    [key("actor"), "disposable-test"],
+  );
+  await alertService.ignoreAlerts(sourceId, "offline", actor.id, "device", recovered.dimension_key);
+  await db.query(
+    `INSERT INTO error_tracking (source, source_id, alert_type, error_count, alert_created)
+     VALUES ('device', ?, 'offline', 0, TRUE), ('device', ?, 'error', 2, FALSE)`,
+    [sourceId, sourceId],
+  );
+  await alertService.unignoreAlerts(sourceId, "offline", actor.id, "device", recovered.dimension_key);
+  const [audit] = await db.query(
+    "SELECT actor_user_id FROM alert_events WHERE alert_id = ? AND event_type = 'unignored'",
+    [recovered.id],
+  );
+  assert.equal(audit.actor_user_id, actor.id);
+  assert.equal((await alertService.getAlertById(recovered.id)).status, "resolved");
+  assert.equal((await alertService.getAlertById(unrelated.id)).status, "active");
+  const tracking = await db.query(
+    "SELECT alert_created FROM error_tracking WHERE source = 'device' AND source_id = ? ORDER BY alert_type",
+    [sourceId],
+  );
+  assert.deepEqual(tracking.map((row) => row.alert_created), [false, false]);
+}
+
 async function run() {
   const [warning, critical, email] = await db.query("SELECT id FROM alert_rules ORDER BY id LIMIT 3");
   await checkCursorAndRollover();
   await checkSeverityAndLinkage(warning.id, critical.id);
   await checkEmailBatch(email.id);
+  await checkEnvironmentThresholds();
+  await checkUnignoreTrackingScope();
   await delay(600); // The alert-count broadcast uses a 500 ms debounce.
   console.log("Alert integration verification passed");
 }

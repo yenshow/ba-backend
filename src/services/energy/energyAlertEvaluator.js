@@ -395,7 +395,6 @@ module.exports = {
   DIM_READING_JUMP,
   clearEnergyRulesCache,
   resolveEnergyAlertQuietly,
-  resolveAllContractStageAlerts,
   syncContractDemandAlerts,
   syncMeterStaleAlerts,
   evaluateReadingJump,

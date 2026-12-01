@@ -12,7 +12,6 @@ const energyDashboardService = require("../services/energy/energyDashboardServic
 const energyReadingsService = require("../services/energy/energyReadingsService");
 const energyAggregationService = require("../services/energy/energyAggregationService");
 const energyNotificationService = require("../services/energy/energyNotificationService");
-const config = require("../config");
 const C = require("../utils/apiErrorCodes");
 const { throwApiError } = require("../utils/apiErrors");
 
@@ -102,35 +101,12 @@ router.get(
   "/dashboard/notifications",
   disableHttpCache,
   asyncHandler(async (req, res) => {
-    const limit = req.query.limit;
-    if (!config.isProduction && String(req.query.mock) === "1") {
-      return res.sendSuccess(
-        energyNotificationService.buildMockNotifications(limit),
-      );
-    }
     res.sendSuccess(
-      await energyNotificationService.getDashboardNotifications({ limit }),
+      await energyNotificationService.getDashboardNotifications({ limit: req.query.limit }),
     );
   }),
 );
 
-if (!config.isProduction) {
-  router.post(
-    "/dev/seed-demo-alerts",
-    requirePermission("system.energy.settings.update"),
-    asyncHandler(async (_req, res) => {
-      res.sendSuccess(await energyNotificationService.seedDemoAlerts());
-    }),
-  );
-
-  router.delete(
-    "/dev/seed-demo-alerts",
-    requirePermission("system.energy.settings.update"),
-    asyncHandler(async (_req, res) => {
-      res.sendSuccess(await energyNotificationService.clearDemoAlerts());
-    }),
-  );
-}
 
 router.get(
   "/usage/aggregated",

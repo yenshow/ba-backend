@@ -562,293 +562,59 @@ async function checkEnvironmentLocations() {
   }
 }
 
-/**
- * 解決閾值警報（統一函數，減少重複代碼）
- * @param {number} systemId - 地點系統 ID
- * @param {string} parameter - 參數名稱
- * @param {number} value - 當前數值
- * @param {string} reason - 解決原因
- * @returns {Promise<void>}
- */
-async function resolveThresholdAlert(
-  systemId,
-  parameter,
-  value,
-  reason = "數值已恢復正常",
-) {
-  try {
-    const dimensionKey = `threshold:${String(parameter).toLowerCase()}`;
-    await alertService.updateAlertStatus(
-      systemId,
-      alertService.ALERT_SOURCES.ENVIRONMENT,
-      "threshold",
-      alertService.ALERT_STATUS.RESOLVED,
-      null,
-      { dimensionKey, reason: "recovered" },
-    );
-
-    logger.debug(
-      `解決警報 | 系統 ${systemId} | 參數 ${parameter} | 數值: ${value} (${reason})`,
-      {
-        systemId,
-        parameter,
-        value,
-        reason,
-        module: "environmentMonitor",
-      },
-    );
-  } catch (error) {
-    // 可能已解決／競態；仍記錄以利現場追蹤
-    logger.warn(
-      `解決警報失敗（可能已解決） | 系統 ${systemId} | 參數 ${parameter}`,
-      {
-        error: error.message,
-        systemId,
-        parameter,
-        module: "environmentMonitor",
-      },
-    );
-  }
-}
-
-/**
- * 檢查並解決環境位置閾值警報
- * 當數值超過閾值時創建警報，當數值恢復正常時自動解決對應的警報
- * @param {number} systemId - 地點系統 ID (location_systems.id)
- * @param {Object} sensorData - 感測器數據 { pm25, pm10, co2, temperature, humidity, noise, ... }
- * @param {Object} locationInfo - 位置資訊（包含名稱等）
- * @returns {Promise<void>}
- */
 async function checkAndResolveThresholds(systemId, sensorData, locationInfo) {
+  const source = alertService.ALERT_SOURCES.ENVIRONMENT;
+  const alertType = "threshold";
   try {
-    // 查詢所有啟用的閾值規則
-    const rules = await alertRuleService.getThresholdRules("environment");
-
-    if (!rules || rules.length === 0) {
-      // 沒有規則，檢查是否有現有的閾值警報需要解決
-      await resolveAllThresholdAlerts(systemId);
-      return;
-    }
-
-    // 先查詢所有現有的 active 閾值警報（不限日期，用於解決跨天警報）
-    // 使用 location_systems.id 作為 source_id
-    // 注意：使用 findAllActiveAlerts 而非 getAlerts，因為需要解決跨天的警報
-    const activeAlerts = await alertService.findAllActiveAlerts(
-      alertService.ALERT_SOURCES.ENVIRONMENT,
-      systemId,
-      "threshold",
-      null, // 不限定 dimension_key，先抓全部 active threshold
-    );
-
+    const rules = await alertRuleService.getThresholdRules(source);
     const scope = {
       systemId: Number(locationInfo?.systemId ?? systemId),
       locationId: Number(locationInfo?.locationId),
       zoneId: Number(locationInfo?.zoneId),
     };
-
-    // 先依地點／區域篩選適用規則，再按參數分組
     const scopedRules = alertRuleService.filterAndSortRulesForScope(rules, scope);
-    if (!scopedRules.length) {
-      await resolveAllThresholdAlerts(systemId);
-      return;
-    }
-    const parameterRules = alertRuleService.groupRulesByParameter(scopedRules);
+    const evaluations = new Map();
 
-    // 記錄每個參數的當前狀態
-    const parameterExceededStatus = new Map(); // parameter -> { exceeded: boolean, matchedRule: rule|null }
-
-    // 第一階段：檢查每個參數的規則，記錄狀態
-    for (const [parameter, paramRules] of parameterRules) {
-      const value = sensorData[parameter];
-
-      // 如果數值不存在，跳過（設備可能離線或未配置）
-      if (value === null || value === undefined) {
-        continue;
+    for (const rule of scopedRules) {
+      const config = rule.condition_config;
+      if (typeof config?.parameter !== "string" || !config.parameter) continue;
+      const dimensionKey = alertRuleService.deriveRuleDimensionKey(rule);
+      const value = sensorData[config.parameter];
+      if (!evaluations.has(dimensionKey)) {
+        evaluations.set(dimensionKey, { value, rule: null });
       }
-
-      // 優先序：system > location > zone > 全域，再嚴重度，再較新 id
-      const orderedRules = [...paramRules].sort(
-        alertRuleService.compareRulesBySpecificity,
-      );
-      let matchedRule = null;
-      let thresholdExceeded = false;
-
-      for (const rule of orderedRules) {
-        const config = rule.condition_config;
-        if (alertRuleService.evaluateThreshold(config, value)) {
-          thresholdExceeded = true;
-          matchedRule = rule;
-          break;
-        }
-      }
-
-      // 記錄參數狀態
-      parameterExceededStatus.set(parameter, {
-        exceeded: thresholdExceeded,
-        matchedRule: matchedRule,
-        value: value,
-      });
-
-      const status = thresholdExceeded
-        ? `超過閾值 (${matchedRule.severity})`
-        : "正常";
-      logger.debug(
-        `位置 ${locationInfo?.name || systemId} | 參數 ${parameter} | 數值 ${value} | ${status}`,
-        {
-          locationName: locationInfo?.name,
-          systemId,
-          parameter,
-          value,
-          status,
-          module: "environmentMonitor",
-        },
-      );
-    }
-
-    // 第二階段：處理警報創建/更新/解決
-    // 優化：直接調用 createAlert，讓它處理創建/更新邏輯（避免重複匹配邏輯）
-    for (const [parameter, status] of parameterExceededStatus) {
-      const { exceeded, matchedRule, value } = status;
-
-      if (exceeded) {
-        // 數值超過閾值
-        const message = await alertRuleService.renderRuleMessage(matchedRule, {
-          source_id: systemId,
-          current_value: value,
-          value,
-        });
-
-        await alertService.createAlert({
-          source: alertService.ALERT_SOURCES.ENVIRONMENT,
-          source_id: systemId,
-          alert_type: "threshold",
-          dimension_key: `threshold:${String(parameter).toLowerCase()}`,
-          rule_id: matchedRule.id,
-          severity: matchedRule.severity,
-          message,
-        });
-      } else {
-        // 數值未超過閾值，如果有對應的 active 警報，則解決它
-        // 使用 findAllActiveAlerts 並傳遞參數，精確匹配需要解決的警報
-        const parameterAlerts = await alertService.findAllActiveAlerts(
-          alertService.ALERT_SOURCES.ENVIRONMENT,
-          systemId,
-          "threshold",
-          `threshold:${String(parameter).toLowerCase()}`,
-        );
-
-        if (parameterAlerts.length > 0) {
-          await resolveThresholdAlert(
-            systemId,
-            parameter,
-            value,
-            "數值已恢復正常",
-          );
-        }
+      const evaluation = evaluations.get(dimensionKey);
+      if (!evaluation.rule && Number.isFinite(value) && alertRuleService.evaluateThreshold(config, value)) {
+        evaluation.rule = rule;
       }
     }
 
-    // 第三階段：處理其他參數的警報（如果該參數在第一階段沒有被處理，但數值存在且正常）
-    // 對於每個未處理的參數，檢查是否有對應的警報需要解決
-    for (const parameter of Array.from(parameterRules.keys())) {
-      // 如果這個參數已經在第二階段處理過了，跳過
-      if (parameterExceededStatus.has(parameter)) {
-        continue;
-      }
+    const active = await alertService.findAllActiveAlerts(source, systemId, alertType);
+    for (const alert of active || []) {
+      const evaluation = evaluations.get(alert.dimension_key);
+      if (evaluation && (evaluation.rule || !Number.isFinite(evaluation.value))) continue;
 
-      const value = sensorData[parameter];
-      // 如果數值不存在，跳過（設備可能離線或未配置）
-      if (value === null || value === undefined) {
-        continue;
-      }
-
-      // 檢查是否有該參數的警報（使用參數顯示名稱精確匹配）
-      const parameterAlerts = await alertService.findAllActiveAlerts(
-        alertService.ALERT_SOURCES.ENVIRONMENT,
-        systemId,
-        "threshold",
-        `threshold:${String(parameter).toLowerCase()}`,
-      );
-
-      // 如果沒有該參數的警報，跳過
-      if (parameterAlerts.length === 0) {
-        continue;
-      }
-
-      // 檢查該參數的數值是否超過閾值
-      const paramRules = parameterRules.get(parameter);
-      if (paramRules) {
-        let stillExceeded = false;
-        for (const rule of paramRules) {
-          if (
-            alertRuleService.evaluateThreshold(rule.condition_config, value)
-          ) {
-            stillExceeded = true;
-            break;
-          }
-        }
-
-        // 如果數值不再超過閾值，解決警報
-        if (!stillExceeded) {
-          await resolveThresholdAlert(
-            systemId,
-            parameter,
-            value,
-            "數值已恢復正常",
-          );
-        }
-      }
-    }
-  } catch (error) {
-    logger.error(`檢查並解決閾值失敗 (systemId: ${systemId})`, {
-      error,
-      systemId,
-      module: "environmentMonitor",
-    });
-  }
-}
-
-/**
- * 解決位置的所有閾值警報（當沒有規則時）
- * @param {number} systemId - 地點系統 ID (location_systems.id)
- * @returns {Promise<void>}
- */
-async function resolveAllThresholdAlerts(systemId) {
-  try {
-    // 使用 findAllActiveAlerts 獲取所有 active 閾值警報（不限日期）
-    const activeAlerts = await alertService.findAllActiveAlerts(
-      alertService.ALERT_SOURCES.ENVIRONMENT,
-      systemId,
-      "threshold",
-      null, // 不限定參數，獲取所有閾值警報
-    );
-
-    // 如果有多個警報，updateAlertStatus 會一次性解決所有匹配的警報
-    // 所以不需要循環調用，直接調用一次即可
-    if (activeAlerts.length > 0) {
       await alertService.updateAlertStatus(
-        systemId,
-        alertService.ALERT_SOURCES.ENVIRONMENT,
-        "threshold",
-        alertService.ALERT_STATUS.RESOLVED,
-        null,
-        { reason: "recovered" },
-      );
+        systemId, source, alertType, alertService.ALERT_STATUS.RESOLVED, null,
+        { dimensionKey: alert.dimension_key, reason: "recovered" },
+      ).catch((error) => {
+        if (error?.code !== C.ALERT_NOT_FOUND) throw error;
+      });
+    }
 
-      logger.debug(
-        `解決所有閾值警報 | 系統 ${systemId} | 共 ${activeAlerts.length} 個警報`,
-        {
-          systemId,
-          alertCount: activeAlerts.length,
-          module: "environmentMonitor",
-        },
-      );
+    for (const [dimensionKey, { rule, value }] of evaluations) {
+      if (!rule) continue;
+      const message = await alertRuleService.renderRuleMessage(rule, {
+        source_id: systemId, current_value: value, value,
+      });
+      await alertService.createAlert({
+        source, source_id: systemId, alert_type: alertType, dimension_key: dimensionKey,
+        rule_id: rule.id, severity: rule.severity, message,
+      });
     }
   } catch (error) {
-    logger.warn(`解決所有閾值警報失敗（可能已解決） | 系統 ${systemId}`, {
-      error: error.message,
-      systemId,
-      module: "environmentMonitor",
+    logger.error("環境閾值警報評估失敗", {
+      systemId, error: error?.message || String(error),
     });
   }
 }

@@ -6,9 +6,10 @@ const deviceService = require("../devices/deviceService");
 const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 const { resolveHcnetSdkPort } = require("../../utils/deviceHelpers");
+const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
 
 const resolveSdkCredentials = (device) => {
-  const cfg = device.config || {};
+  const cfg = materializeDeviceConfig(device.config || {}) || {};
 
   if (device.type_code === "controller" && cfg.protocol === "hcnet_sdk") {
     if (!cfg.host || !cfg.username || !cfg.password) {

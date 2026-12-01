@@ -1,16 +1,17 @@
 const db = require("../../database/db");
 const { parseConfig } = require("../../utils/deviceHelpers");
+const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
 const { createIsapiClient } = require("../accessControl/isapiClient");
 const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 
 function hasIsapiCredentials(config) {
-  const cfg = parseConfig(config) || {};
+  const cfg = materializeDeviceConfig(parseConfig(config) || {}) || {};
   return Boolean(cfg.host && cfg.username && cfg.password);
 }
 
 function resolveIsapiClientFromConfig(config, label = "設備", typeCode) {
-  const cfg = parseConfig(config) || {};
+  const cfg = materializeDeviceConfig(parseConfig(config) || {}) || {};
   if (!hasIsapiCredentials(cfg)) {
     throw createApiError(
       C.ACCESS_CONTROL_CONFIG_INCOMPLETE,
@@ -25,7 +26,7 @@ function resolveIsapiClientFromConfig(config, label = "設備", typeCode) {
 
 function resolveIsapiClientFromDeviceRow(row, label = "設備") {
   const deviceId = Number(row?.id);
-  const cfg = parseConfig(row?.config) || {};
+  const cfg = materializeDeviceConfig(parseConfig(row?.config) || {}) || {};
   const { client } = resolveIsapiClientFromConfig(cfg, label, row?.type_code);
   return {
     deviceId,

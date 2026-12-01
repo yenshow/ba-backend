@@ -1431,6 +1431,44 @@ async function ensureDevicesEnabledColumn(pool) {
   `);
 }
 
+/** AUTH-04：管理員重設後強制使用者改密 */
+async function ensureUsersMustChangePasswordColumn(pool) {
+  await pool.query(`
+    ALTER TABLE users
+      ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE
+  `);
+}
+
+/**
+ * 將 devices.config.password 明文改為 enc:v1:…（可重跑；已加密略過）
+ * @returns {Promise<number>} 轉換筆數
+ */
+async function migrateDeviceConfigPasswords(pool) {
+  const {
+    ENC_PREFIX,
+    encryptPlainPassword,
+  } = require("../utils/deviceConfigCrypto");
+  const result = await pool.query(`
+    SELECT id, config->>'password' AS password
+    FROM devices
+    WHERE jsonb_typeof(config->'password') = 'string'
+      AND config->>'password' <> ''
+      AND config->>'password' NOT LIKE $1
+  `, [`${ENC_PREFIX}%`]);
+  const rows = result.rows || result || [];
+  let migrated = 0;
+  for (const row of rows) {
+    const { rowCount } = await pool.query(
+      `UPDATE devices
+       SET config = jsonb_set(config, '{password}', to_jsonb($1::text))
+       WHERE id = $2 AND config->>'password' = $3`,
+      [encryptPlainPassword(row.password), row.id, row.password],
+    );
+    migrated += rowCount;
+  }
+  return migrated;
+}
+
 /** 既有庫：多媒體資訊牆席次（1 指紋＝1 台；seat_token_hash 綁本機憑證） */
 async function ensureMultimediaWallSeatsTable(pool) {
   await pool.query(`
@@ -1608,6 +1646,8 @@ async function applySchemaPatches(pool) {
   await ensureVideoIntercomTypeCode(pool);
   await stripPeopleCountingAccessControlGroups(pool);
   await ensureDevicesEnabledColumn(pool);
+  await ensureUsersMustChangePasswordColumn(pool);
+  const devicePasswordMigrated = await migrateDeviceConfigPasswords(pool);
   await ensurePersonsCustomFieldsColumn(pool);
   await ensureIntercomLocationSystemType(pool);
   await ensureSecurityScheduleRulesTable(pool);
@@ -1642,6 +1682,7 @@ async function applySchemaPatches(pool) {
     energyAlertRuleSync,
     securityAlertRuleSync,
     migratedSensorModels,
+    devicePasswordMigrated,
   });
 }
 
@@ -1656,6 +1697,8 @@ module.exports = {
   ensureVideoIntercomTypeCode,
   stripPeopleCountingAccessControlGroups,
   ensureDevicesEnabledColumn,
+  ensureUsersMustChangePasswordColumn,
+  migrateDeviceConfigPasswords,
   ensurePersonsCustomFieldsColumn,
   ensureIntercomLocationSystemType,
   ensureAlertAccessDoorDeviceIds,

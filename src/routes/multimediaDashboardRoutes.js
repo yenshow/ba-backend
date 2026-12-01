@@ -69,7 +69,7 @@ const optionalAuthenticate = async (req, _res, next) => {
     const decoded = userService.verifyToken(token);
     if (!decoded) return next();
     const versionCheck = await userService.verifyTokenVersion(decoded);
-    if (!versionCheck.ok) return next();
+    if (!versionCheck.ok || versionCheck.mustChangePassword) return next();
     req.user = decoded;
   } catch {
     /* ignore */

@@ -127,6 +127,17 @@ const jwt = {
 };
 
 /**
+ * 設備連線密碼加密（與 JWT_SECRET 分離；HA／備援機須相同）
+ * 舊站可能使用範例金鑰；新安裝精靈建立管理員時配置獨立金鑰。
+ */
+const defaultDeviceSecretsKey = "dev-device-secrets-key-change-in-production";
+const deviceSecretsKey = getEnv("DEVICE_SECRETS_KEY", defaultDeviceSecretsKey);
+const deviceSecrets = {
+  key: deviceSecretsKey,
+  usesDefaultKey: deviceSecretsKey === defaultDeviceSecretsKey,
+};
+
+/**
  * API 全站限流（每 IP 滑動窗口）
  * RATE_LIMIT_MAX / RATE_LIMIT_WINDOW_MS 可覆寫；壓測可暫時提高 max。
  */
@@ -335,6 +346,7 @@ module.exports = {
   modbus,
   database,
   jwt,
+  deviceSecrets,
   rateLimit,
   features,
   yscp,

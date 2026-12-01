@@ -385,51 +385,20 @@ async function getAlertRules(source, alertType, enabled = true) {
  * @returns {Promise<Array>} 閾值規則列表
  */
 async function getThresholdRules(source, parameter = null) {
-  try {
-    // 檢查緩存
-    const cacheKey = source;
-    let cached = thresholdRulesCache.get(cacheKey);
-
-    // 如果緩存不存在，從資料庫查詢並緩存
-    if (!cached) {
-      const query = `
-        SELECT * FROM active_alert_rules
-        WHERE source = ? 
-          AND alert_type = 'threshold'
-          AND condition_type = 'threshold'
-          AND enabled = TRUE
-        ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'error' THEN 2 WHEN 'warning' THEN 3 END, id DESC
-      `;
-
-      const result = await db.query(query, [source]);
-      const rules = result || [];
-
-      // 快取：避免 monitor 每輪重複查 DB；規則變更時會清除
-      thresholdRulesCache.set(cacheKey, {
-        rules: rules,
-        timestamp: Date.now(),
-      });
-
-      cached = thresholdRulesCache.get(cacheKey);
-    }
-
-    // 如果指定了參數，過濾出該參數的規則
-    if (parameter) {
-      return cached.rules.filter(
-        (rule) => rule.condition_config?.parameter === parameter,
-      );
-    }
-
-    return cached.rules;
-  } catch (error) {
-    ruleLogger.error("查詢閾值規則失敗", {
-      source,
-      parameter,
-      error: error?.message || String(error),
-      module: "alertRuleService",
-    });
-    return [];
+  let rules = thresholdRulesCache.get(source);
+  if (!rules) {
+    rules = await db.query(
+      `SELECT * FROM active_alert_rules
+       WHERE source = ? AND alert_type = 'threshold' AND condition_type = 'threshold'
+         AND enabled = TRUE
+       ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'error' THEN 2 WHEN 'warning' THEN 3 END, id DESC`,
+      [source],
+    );
+    thresholdRulesCache.set(source, rules);
   }
+  return parameter
+    ? rules.filter((rule) => rule.condition_config?.parameter === parameter)
+    : rules;
 }
 
 /**
@@ -1045,35 +1014,7 @@ function getParameterDisplayName(parameter) {
   return getCatalogParameterDisplayName(parameter);
 }
 
-/**
- * 按參數分組規則
- * @param {Array} rules - 規則列表
- * @returns {Map<string, Array>} 按參數分組的規則
- */
-function groupRulesByParameter(rules) {
-  const grouped = new Map();
 
-  for (const rule of rules) {
-    const parameter = rule.condition_config?.parameter;
-    if (!parameter) continue;
-
-    if (!grouped.has(parameter)) {
-      grouped.set(parameter, []);
-    }
-    grouped.get(parameter).push(rule);
-  }
-
-  // 對每個參數的規則按嚴重程度排序
-  for (const [parameter, paramRules] of grouped) {
-    paramRules.sort((a, b) => {
-      const orderA = SEVERITY_ORDER[a.severity] || 999;
-      const orderB = SEVERITY_ORDER[b.severity] || 999;
-      return orderA - orderB;
-    });
-  }
-
-  return grouped;
-}
 
 /**
  * 匹配規則（通用函數）
@@ -1185,7 +1126,6 @@ module.exports = {
   formatMessage,
   getParameterDisplayName,
   getThresholdOperatorDisplayLabel,
-  groupRulesByParameter,
   matchRule,
   ruleAppliesToScope,
   ruleAppliesToAnyScope,
