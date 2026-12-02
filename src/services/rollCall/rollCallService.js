@@ -399,7 +399,7 @@ const deleteRule = async (ruleId) => {
 
   return db.transaction(async (tx) => {
     const existing = await tx(
-      `SELECT id, location_id FROM active_roll_call_rules WHERE id = ? FOR UPDATE`,
+      `SELECT location_id FROM active_roll_call_rules WHERE id = ?`,
       [id],
     );
     if (!existing?.length) throwApiError(C.NOT_FOUND, "找不到規則");
@@ -408,28 +408,21 @@ const deleteRule = async (ruleId) => {
       ROLL_CALL_RULES_LOCK_NS,
       locationId,
     ]);
-    await tx(
+    const archived = await tx(
       `UPDATE roll_call_rules
        SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE
-       WHERE id = ? AND archived_at IS NULL`,
-      [id],
+       WHERE id = ? AND location_id = ? AND archived_at IS NULL
+       RETURNING id`,
+      [id, locationId],
     );
+    if (!archived?.length) throwApiError(C.NOT_FOUND, "找不到規則");
     const sideEffects = await applyArchivedRulesSideEffectsInTx(tx, [id]);
     return { id, ...sideEffects };
   });
 };
 
-const replaceLocationRules = async (locationId, rulesInput) => {
-  const id = Number(locationId);
-  if (!Number.isFinite(id) || id <= 0) {
-    throwApiError(C.VALIDATION_REQUIRED, "地點不能為空");
-  }
-  await assertLocationIsRollCall(id);
-  // 並發以 replaceLocationRulesInTx 內 advisory lock／FOR UPDATE 為準
-  return db.transaction(async (tx) =>
-    replaceLocationRulesInTx(tx, id, rulesInput),
-  );
-};
+const replaceLocationRules = (locationId, rulesInput) =>
+  db.transaction((tx) => replaceLocationRulesInTx(tx, locationId, rulesInput));
 
 /**
  * 開場／補插名單（與排班儲存後對齊共用 applyRosterPartitionToSession）。

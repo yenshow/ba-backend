@@ -252,115 +252,113 @@ async function createZone(zoneData, userId, options = {}) {
     // 驗證必填欄位
     const trimmedName = validateName(name, "區域名稱");
 
-    // 檢查區域名稱是否已存在
-    const existingZone = await db.query(
-      "SELECT id FROM active_zones WHERE name = $1",
-      [trimmedName],
-    );
-
-    let zoneId;
-    let isMerged = false;
-
-    if (existingZone.length > 0) {
-      // 區域名稱已存在，使用現有區域（自動合併）
-      zoneId = existingZone[0].id;
-      isMerged = true;
-
-      // 更新區域的其他欄位
-      const updates = [];
-      const params = [];
-      let paramIndex = 1;
-
-      if (buildingId !== undefined) {
-        updates.push(`building_id = $${paramIndex++}`);
-        params.push(buildingId || null);
-      }
-      if (imageUrl !== undefined) {
-        updates.push(`image_url = $${paramIndex++}`);
-        params.push(imageUrl || null);
-      }
-      if (description !== undefined) {
-        updates.push(`description = $${paramIndex++}`);
-        params.push(description || null);
-      }
-      if (zoneSortOrderBody !== undefined && zoneSortOrderBody !== null) {
-        const n = parseInt(zoneSortOrderBody, 10);
-        if (!Number.isNaN(n) && n >= 0) {
-          updates.push(`sort_order = $${paramIndex++}`);
-          params.push(n);
-        }
-      }
-
-      if (updates.length > 0) {
-        params.push(zoneId);
-        await db.query(
-          `UPDATE active_zones SET ${updates.join(
-            ", ",
-          )}, updated_at = CURRENT_TIMESTAMP WHERE id = $${paramIndex}`,
-          params,
-        );
-      }
-    } else {
-      // 建立新區域
-      let zoneSortVal;
-      if (zoneSortOrderBody !== undefined && zoneSortOrderBody !== null) {
-        const n = parseInt(zoneSortOrderBody, 10);
-        if (!Number.isNaN(n) && n >= 0) zoneSortVal = n;
-      }
-      if (zoneSortVal === undefined) {
-        const r = await db.query(
-          `SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM active_zones`,
-        );
-        zoneSortVal = r[0]?.n ?? 0;
-      }
-      const zoneResult = await db.query(
-        `INSERT INTO zones (name, building_id, image_url, description, created_by, sort_order)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id`,
-        [
-          trimmedName,
-          buildingId || null,
-          imageUrl || null,
-          description || null,
-          userId || null,
-          zoneSortVal,
-        ],
-      );
-      zoneId = zoneResult[0].id;
-    }
-
-    // 如果有地點需要建立，使用事務確保一起建立
     const validLocations = getValidLocations(locations);
     const rollCallWrite = emptyRollCallWriteMeta();
-    if (validLocations.length > 0) {
-      await db.transaction(async (query) => {
-        const orderedLocationIds = [];
-        for (const location of validLocations) {
-          const nid = await systemOps.createLocationWithSystems(
-            query,
-            zoneId,
-            location,
-            userId,
-            locationMutationOptions,
-          );
-          orderedLocationIds.push(nid);
-          await maybeWriteRollCallRulesInTx(
-            query,
-            systemTypeScope,
-            nid,
-            location,
-            rollCallWrite,
-          );
+    const { zoneId, isMerged } = await db.transaction(async (query) => {
+      // 檢查區域名稱是否已存在
+      const existingZone = await query(
+        "SELECT id FROM active_zones WHERE name = $1",
+        [trimmedName],
+      );
+
+      let zoneId;
+      let isMerged = false;
+
+      if (existingZone.length > 0) {
+        // 區域名稱已存在，使用現有區域（自動合併）
+        zoneId = existingZone[0].id;
+        isMerged = true;
+
+        // 更新區域的其他欄位
+        const updates = [];
+        const params = [];
+        let paramIndex = 1;
+
+        if (buildingId !== undefined) {
+          updates.push(`building_id = $${paramIndex++}`);
+          params.push(buildingId || null);
         }
-        for (let i = 0; i < orderedLocationIds.length; i++) {
+        if (imageUrl !== undefined) {
+          updates.push(`image_url = $${paramIndex++}`);
+          params.push(imageUrl || null);
+        }
+        if (description !== undefined) {
+          updates.push(`description = $${paramIndex++}`);
+          params.push(description || null);
+        }
+        if (zoneSortOrderBody !== undefined && zoneSortOrderBody !== null) {
+          const n = parseInt(zoneSortOrderBody, 10);
+          if (!Number.isNaN(n) && n >= 0) {
+            updates.push(`sort_order = $${paramIndex++}`);
+            params.push(n);
+          }
+        }
+
+        if (updates.length > 0) {
+          params.push(zoneId);
           await query(
-            `UPDATE active_locations SET sort_order = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND zone_id = $3`,
-            [i, orderedLocationIds[i], zoneId],
+            `UPDATE active_zones SET ${updates.join(
+              ", ",
+            )}, updated_at = CURRENT_TIMESTAMP WHERE id = $${paramIndex}`,
+            params,
           );
         }
-      });
-      await syncElevatorFloorsIfPresent(locations);
-    }
+      } else {
+        // 建立新區域
+        let zoneSortVal;
+        if (zoneSortOrderBody !== undefined && zoneSortOrderBody !== null) {
+          const n = parseInt(zoneSortOrderBody, 10);
+          if (!Number.isNaN(n) && n >= 0) zoneSortVal = n;
+        }
+        if (zoneSortVal === undefined) {
+          const r = await query(
+            `SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM active_zones`,
+          );
+          zoneSortVal = r[0]?.n ?? 0;
+        }
+        const zoneResult = await query(
+          `INSERT INTO zones (name, building_id, image_url, description, created_by, sort_order)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [
+            trimmedName,
+            buildingId || null,
+            imageUrl || null,
+            description || null,
+            userId || null,
+            zoneSortVal,
+          ],
+        );
+        zoneId = zoneResult[0].id;
+      }
+
+      const orderedLocationIds = [];
+      for (const location of validLocations) {
+        const nid = await systemOps.createLocationWithSystems(
+          query,
+          zoneId,
+          location,
+          userId,
+          locationMutationOptions,
+        );
+        orderedLocationIds.push(nid);
+        await maybeWriteRollCallRulesInTx(
+          query,
+          systemTypeScope,
+          nid,
+          location,
+          rollCallWrite,
+        );
+      }
+      for (let i = 0; i < orderedLocationIds.length; i++) {
+        await query(
+          `UPDATE active_locations SET sort_order = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND zone_id = $3`,
+          [i, orderedLocationIds[i], zoneId],
+        );
+      }
+      return { zoneId, isMerged };
+    });
+    if (validLocations.length > 0) await syncElevatorFloorsIfPresent(locations);
 
     // 取得建立後的完整區域資料
     const zoneResult = await getZoneById(zoneId);

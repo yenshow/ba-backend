@@ -269,6 +269,21 @@ function buildDigestResponse({
   return `Digest ${parts.join(", ")}`;
 }
 
+/** @param {unknown} raw Retry-After header */
+function parseRetryAfterMs(raw) {
+  if (raw == null || raw === "") return null;
+  const s = String(Array.isArray(raw) ? raw[0] : raw).trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) {
+    const sec = Number(s);
+    return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : null;
+  }
+  const when = Date.parse(s);
+  if (!Number.isFinite(when)) return null;
+  const ms = when - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
 function throwIfBadStatus(res) {
   if (res.status < 400) return;
   const isStream = Boolean(res.data && typeof res.data.pipe === "function");
@@ -280,18 +295,26 @@ function throwIfBadStatus(res) {
       : typeof res.data === "string"
         ? res.data.slice(0, 500)
         : JSON.stringify(res.data).slice(0, 500);
-  const msg =
+  const message =
     res.data?.message ||
     res.data?.error ||
     (fallbackBody
       ? `${res.statusText || `HTTP ${res.status}`}: ${fallbackBody}`
       : res.statusText || `HTTP ${res.status}`);
   const status = res.status;
+  const msg = status === 429 ? `HTTP 429: ${message}` : message;
   const code =
     status >= 500 ? C.BAD_GATEWAY : C.ACCESS_CONTROL_ISAPI_INVALID_RESPONSE;
+  const headers = res.headers || {};
+  const retryAfterRaw =
+    headers["retry-after"] ?? headers["Retry-After"] ?? null;
+  const retryAfterMs = parseRetryAfterMs(retryAfterRaw);
+  const details = { status };
+  if (fallbackBody) details.body = fallbackBody;
+  if (retryAfterMs != null) details.retryAfterMs = retryAfterMs;
   throwApiError(code, msg, {
     statusCode: status >= 400 && status <= 599 ? status : 502,
-    details: fallbackBody ? { status, body: fallbackBody } : { status },
+    details,
   });
 }
 

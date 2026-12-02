@@ -388,11 +388,17 @@ async function syncPersonsToAccessDevices({
 
 async function startPersistedSyncJob(params, run) {
   const { jobId, locationId, progress } = params;
-  await personSyncJobStore.createJob({
+  const jobParams = {
     ...params,
     status: "queued",
     itemsMeta: { issuesTotal: 0, tailTotal: 0, issuesStored: 0, tailStored: 0 },
-  });
+  };
+  if (locationId > 0) {
+    const created = await personSyncJobStore.createOrReuseLocationScopedJob(jobParams);
+    if (created.reused) return created;
+  } else {
+    await personSyncJobStore.createJob(jobParams);
+  }
   const execute = async () => {
     const job = { jobId, locationId, progress, pendingWrites: new Set() };
     let result = null;
@@ -426,16 +432,6 @@ async function startPersistedSyncJob(params, run) {
 
 async function startSyncLocationJob(locationId) {
   const locId = Number(locationId);
-  if (Number.isFinite(locId) && locId > 0) {
-    const existing = await personSyncJobStore.findRunningJobByTypeAndLocation(
-      "sync_location",
-      locId,
-    );
-    if (existing) {
-      return { jobId: existing, reused: true };
-    }
-  }
-
   const jobId = `syncloc_${Date.now()}_${Math.random().toString(16).slice(2)}`;
 
   const progress = {
@@ -475,7 +471,7 @@ async function startSyncLocationJob(locationId) {
       if (Number.isFinite(locId) && locId > 0) {
         job.progress.waitMessage = "等待人員同步釋放設備…";
         job._flushProgress?.(true);
-        await personSyncJobConflictWait.waitForConflictingPersonSyncJobs(locId);
+        await personSyncJobConflictWait.waitForConflictingPersonSyncJobs(locId, { jobId });
         job.progress.waitMessage = null;
         job._flushProgress?.(true);
       }

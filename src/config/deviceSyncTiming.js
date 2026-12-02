@@ -56,6 +56,12 @@ const TRANSIENT_BUSY_BASE_MS = envNum(
 /** 單地點 sync job 進度寫回 DB 的最小間隔（ms）；供前端輪詢 overlay */
 const PROGRESS_FLUSH_MS = envNum("DEVICE_SYNC_PROGRESS_FLUSH_MS", 2000);
 
+/** 同地點內不同設備寫入併發（同 deviceId 仍由 deviceWriteGate 串行） */
+const DEVICE_CONCURRENCY = Math.max(
+  1,
+  Math.min(8, Math.trunc(envNum("DEVICE_SYNC_DEVICE_CONCURRENCY", 2))),
+);
+
 module.exports = {
   STEP_DELAY_MS,
   PERSON_BATCH_EVERY,
@@ -66,4 +72,5 @@ module.exports = {
   TRANSIENT_RETRY_BASE_MS,
   TRANSIENT_BUSY_BASE_MS,
   PROGRESS_FLUSH_MS,
+  DEVICE_CONCURRENCY,
 };

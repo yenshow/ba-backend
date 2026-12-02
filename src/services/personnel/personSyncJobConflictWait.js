@@ -7,6 +7,12 @@ const { throwApiError } = require("../../utils/apiErrors");
 
 const POLL_MS = 2000;
 const DEFAULT_TIMEOUT_MS = 120_000;
+// 兩類 job 都有等待規則，依同一順序只等待較早建立的工作。
+const olderJobsCondition = `
+  AND (?::text IS NULL OR (created_at, job_id) < (
+    SELECT created_at, job_id FROM person_sync_jobs WHERE job_id = ?
+  ))
+`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,11 +62,11 @@ async function waitWhileConflict(hasConflict, message, timeoutMs) {
 /**
  * person_sync 啟動前：等待同地點的 sync_location／elevator_sync_location
  * @param {number[]} locationIds
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, jobId?: string|null }} [opts]
  */
 async function waitForConflictingLocationJobs(
   locationIds,
-  { timeoutMs = DEFAULT_TIMEOUT_MS } = {},
+  { timeoutMs = DEFAULT_TIMEOUT_MS, jobId = null } = {},
 ) {
   const ids = toPositiveIds(locationIds);
   if (!ids.length) return;
@@ -73,9 +79,10 @@ async function waitForConflictingLocationJobs(
           WHERE status IN ('queued', 'running')
             AND job_type IN ('sync_location', 'elevator_sync_location')
             AND location_id = ANY(?::int[])
+            ${olderJobsCondition}
           LIMIT 1
         `,
-        [ids],
+        [ids, jobId, jobId],
       );
       return Boolean(rows?.length);
     },
@@ -129,11 +136,11 @@ async function personHasTouchAtLocation(personId, locationId) {
 /**
  * 地點 sync／車牌觸發前：等待碰此地點的進行中 person_sync
  * @param {number} locationId
- * @param {{ timeoutMs?: number }} [opts]
+ * @param {{ timeoutMs?: number, jobId?: string|null }} [opts]
  */
 async function waitForConflictingPersonSyncJobs(
   locationId,
-  { timeoutMs = DEFAULT_TIMEOUT_MS } = {},
+  { timeoutMs = DEFAULT_TIMEOUT_MS, jobId = null } = {},
 ) {
   const locId = Math.trunc(Number(locationId));
   if (!Number.isFinite(locId) || locId <= 0) return;
@@ -146,9 +153,9 @@ async function waitForConflictingPersonSyncJobs(
           FROM person_sync_jobs
           WHERE status IN ('queued', 'running')
             AND job_type = 'person_sync'
-          ORDER BY created_at ASC
-          LIMIT 20
+            ${olderJobsCondition}
         `,
+        [jobId, jobId],
       );
       for (const row of rows || []) {
         const progress = row.progress || {};

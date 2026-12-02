@@ -196,7 +196,7 @@ const main = async () => {
       if (!isProcessableEvent(payload)) continue;
       const eventTime = String(item.time || item.dateTime || "").trim();
       if (!eventTime) continue;
-      const existing = await findExistingAccessEvent(deviceId, payload);
+      const existing = await findExistingAccessEvent(deviceId, payload, { eventTime });
       const pictureUrl = extractPictureUrl(item);
       candidates.push({
         index: candidates.length + 1,

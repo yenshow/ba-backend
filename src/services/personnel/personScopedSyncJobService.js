@@ -300,7 +300,7 @@ async function runPersonSync(job, params) {
     ? "等待地點同步釋放設備…"
     : null;
   job._flushProgress?.(true);
-  await personSyncJobConflictWait.waitForConflictingLocationJobs(waitIds);
+  await personSyncJobConflictWait.waitForConflictingLocationJobs(waitIds, { jobId: job.jobId });
   job.progress.waitMessage = null;
   job._flushProgress?.(true);
 

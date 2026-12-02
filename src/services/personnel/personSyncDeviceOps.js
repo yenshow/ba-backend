@@ -20,6 +20,8 @@ const {
   getAccessCredentialCapabilitiesByDeviceIds,
 } = require("../../utils/accessCredentialCapabilities");
 const { pushPersonSyncWarning } = require("../../utils/personDisplayUtils");
+const { withDeviceWriteLock } = require("./deviceWriteGate");
+const { mapWithConcurrency } = require("../../utils/mapWithConcurrency");
 const { resolveCardNos } = require("../../utils/accessControlCardsUtils");
 const { assertSafeOutboundUrl } = require("../../utils/safeUrl");
 const { resolveUploadFilePath } = require("../../utils/baDataPaths");
@@ -29,6 +31,8 @@ const {
   isPermanentCardEmployeeNoError,
   isDeviceBusyError,
   isTransientIsapiNetworkError,
+  getIsapiHttpStatus,
+  getRetryAfterMs,
   readStepErrorMessage,
 } = require("./personnelIsapiErrorUtils");
 const {
@@ -40,6 +44,7 @@ const {
   TRANSIENT_RETRY_ATTEMPTS,
   TRANSIENT_RETRY_BASE_MS,
   TRANSIENT_BUSY_BASE_MS,
+  DEVICE_CONCURRENCY,
 } = require("../../config/deviceSyncTiming");
 
 function toMessage(err) {
@@ -102,20 +107,28 @@ async function withTransientRetry(fn, meta = {}) {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (
-        !isTransientIsapiNetworkError(err) ||
-        attempt >= TRANSIENT_RETRY_ATTEMPTS
-      ) {
-        throw err;
-      }
+      if (!isTransientIsapiNetworkError(err)) throw err;
       const busy = isDeviceBusyError(err);
       const baseMs = busy ? TRANSIENT_BUSY_BASE_MS : TRANSIENT_RETRY_BASE_MS;
-      const waitMs = baseMs * 2 ** (attempt - 1);
+      const exponentialMs = baseMs * 2 ** (attempt - 1);
+      const retryAfterMs = getRetryAfterMs(err);
+      const waitMs =
+        retryAfterMs != null
+          ? Math.max(exponentialMs, retryAfterMs)
+          : exponentialMs;
+      const httpStatus = getIsapiHttpStatus(err);
+      if (attempt >= TRANSIENT_RETRY_ATTEMPTS) {
+        // 本人已無重試額度，仍先讓設備降載再處理下一人。
+        if (httpStatus === 429) await delay(waitMs);
+        throw err;
+      }
       logger.warn("ISAPI 暫態錯誤，準備重試", {
         attempt,
         maxAttempts: TRANSIENT_RETRY_ATTEMPTS,
         waitMs,
         busy,
+        httpStatus,
+        retryAfterMs,
         deviceId: meta.deviceId ?? null,
         employeeNo: meta.employeeNo ?? null,
         stage: meta.stage ?? null,
@@ -135,9 +148,11 @@ async function withTransientRetry(fn, meta = {}) {
  * @returns {Promise<T>}
  */
 async function deviceOp(fn, meta = {}) {
-  const result = await withTransientRetry(fn, meta);
-  await delay(SYNC_DELAY_MS);
-  return result;
+  return withDeviceWriteLock(meta.deviceId, async () => {
+    const result = await withTransientRetry(fn, meta);
+    await delay(SYNC_DELAY_MS);
+    return result;
+  });
 }
 
 /**
@@ -314,10 +329,13 @@ async function syncPersonToDevice(
   options = {},
 ) {
   const forceUserInfo = Boolean(options?.forceUserInfo);
+  /** 設備缺人（toAdd）時連同憑證一併強制重送，略過「成功且未變更」 */
+  const forceCredentials = Boolean(options?.forceCredentials);
   const credentials = resolveAccessCredentialCapabilities(
     options?.credentials ?? null,
   );
-  const stateByEmployeeNo = reporter?.__stateByEmployeeNo || null;
+  const stateByEmployeeNo =
+    options?.stateByEmployeeNo || reporter?.__stateByEmployeeNo || null;
   const stateRow =
     stateByEmployeeNo && person?.employeeNo != null
       ? stateByEmployeeNo.get(String(person.employeeNo)) || null
@@ -490,7 +508,7 @@ async function syncPersonToDevice(
       );
       const faceUnchanged =
         lastHash && faceHash && lastHash === faceHash;
-      if (lastStatus === "success" && faceUnchanged) {
+      if (!forceCredentials && lastStatus === "success" && faceUnchanged) {
         reporter?.skipOp?.({
           employeeNo: person.employeeNo,
           deviceId,
@@ -499,6 +517,7 @@ async function syncPersonToDevice(
           message: "未變更",
         });
       } else if (
+        !forceCredentials &&
         lastStatus === "failed" &&
         faceUnchanged &&
         isPermanentFaceModelingError(faceError)
@@ -507,6 +526,7 @@ async function syncPersonToDevice(
           deviceId,
           employeeNo: person.employeeNo,
         });
+        pushPersonSyncWarning(warnings, person, { type: "face", deviceId, message: faceError });
         reporter?.skipOp?.({
           employeeNo: person.employeeNo,
           deviceId,
@@ -652,7 +672,7 @@ async function syncPersonToDevice(
         error: toMessage(searchErr),
       });
     }
-  } else if (lastStatus === "success" && cardUnchanged) {
+  } else if (!forceCredentials && lastStatus === "success" && cardUnchanged) {
     reporter?.skipOp?.({
       employeeNo: person.employeeNo,
       deviceId,
@@ -661,6 +681,7 @@ async function syncPersonToDevice(
       message: "未變更",
     });
   } else if (
+    !forceCredentials &&
     lastStatus === "failed" &&
     cardUnchanged &&
     isPermanentCardEmployeeNoError(cardError)
@@ -669,6 +690,7 @@ async function syncPersonToDevice(
       deviceId,
       employeeNo: person.employeeNo,
     });
+    pushPersonSyncWarning(warnings, person, { type: "card", deviceId, message: cardError });
     reporter?.skipOp?.({
       employeeNo: person.employeeNo,
       deviceId,
@@ -846,6 +868,7 @@ async function syncPersonToDevice(
     (fp) => String(fp?.fingerData || "").trim() !== "",
   );
   const canSkipWholeFingerprint =
+    !forceCredentials &&
     hasAnyFpTemplate &&
     lastFpStatus === "success" &&
     fingerprintHash &&
@@ -883,18 +906,19 @@ async function syncPersonToDevice(
     const prevHash = prev?.hash != null ? String(prev.hash) : null;
     const prevStatus = prev?.status != null ? String(prev.status) : null;
     if (
+      !forceCredentials &&
       prevStatus === "success" &&
       prevHash &&
       tplHash &&
       prevHash === tplHash
     ) {
       reporter?.skipOp?.({
-        employeeNo: person.employeeNo,
-        deviceId,
-        action: "sync",
-        stage: `fingerprint:${fingerPrintID}`,
-        message: "未變更",
-      });
+          employeeNo: person.employeeNo,
+          deviceId,
+          action: "sync",
+          stage: `fingerprint:${fingerPrintID}`,
+          message: "未變更",
+        });
       continue;
     }
 
@@ -1040,10 +1064,10 @@ async function syncAccessDevicesWithPersons(
   ];
   if (!normalizedDeviceIds.length) return;
 
-  const platformSyncedByDevice =
-    await personDeviceSyncStateService.getSyncedEmployeeNosByDeviceIds(
-      normalizedDeviceIds,
-    );
+  if (locationId != null) {
+    const { assertAccessControlDevicesExclusiveToLocation } = require("../location/locationSystemOps");
+    await assertAccessControlDevicesExclusiveToLocation(db.query, locationId, normalizedDeviceIds);
+  }
   const deviceNameById = await getDeviceNameByIds(normalizedDeviceIds);
   const credentialsByDeviceId =
     await getAccessCredentialCapabilitiesByDeviceIds(normalizedDeviceIds);
@@ -1053,98 +1077,35 @@ async function syncAccessDevicesWithPersons(
     deviceTotal: normalizedDeviceIds.length,
   });
 
-  // 讀設備全量 employeeNo 清單成本高：同一個 job 內加 TTL cache，避免重試/二次流程又打一次
-  const employeeNosCacheTtlMs = 60_000;
-  const employeeNosCache = new Map(); // deviceId -> { at:number, list:string[] }
-  const fetchAllEmployeeNosFromDeviceCached = async (deviceId) => {
-    const now = Date.now();
-    const key = Number(deviceId);
-    const cached = employeeNosCache.get(key) || null;
-    if (
-      cached &&
-      employeeNosCacheTtlMs > 0 &&
-      now - cached.at <= employeeNosCacheTtlMs &&
-      Array.isArray(cached.list)
-    ) {
-      return cached.list;
-    }
-    const list = await fetchAllEmployeeNosFromDevice(deviceId);
-    employeeNosCache.set(key, { at: now, list });
-    return list;
-  };
-
-  // total ops：每台設備的 add + sync + delete（delete 以 employeeNo 筆數計）
-  let estimatedTotalOps = 0;
-  const deviceTargets = new Map();
-  for (const deviceId of normalizedDeviceIds) {
-    try {
-      const targets = buildDevicePersonSyncTargets(
-        new Set(await fetchAllEmployeeNosFromDeviceCached(deviceId)),
-        targetList,
-        targetEmployeeNos,
-        platformSyncedByDevice.get(Number(deviceId)),
-      );
-      deviceTargets.set(deviceId, targets);
-      estimatedTotalOps +=
-        targets.toAdd.length + targets.toSync.length + targets.toDelete.length;
-    } catch (err) {
-      // 讀取清單失敗的設備會跳過，totalOps 先不加
-      deviceTargets.set(deviceId, {
-        currentEmployeeNos: null,
-        toSync: [],
-        toAdd: [],
-        toDelete: [],
-      });
-    }
-  }
-  reporter?.setTotals?.({ totalOps: estimatedTotalOps });
-
-  for (let i = 0; i < normalizedDeviceIds.length; i++) {
-    const deviceId = normalizedDeviceIds[i];
+  const employeeNos = [...targetEmployeeNos];
+  let totalOps = targetList.length * normalizedDeviceIds.length;
+  reporter?.setTotals?.({ totalOps });
+  const results = await mapWithConcurrency(normalizedDeviceIds, (deviceId, i) => withDeviceWriteLock(deviceId, async () => {
     reporter?.markDevice?.({
       deviceId,
       deviceIndex: i + 1,
       deviceTotal: normalizedDeviceIds.length,
     });
 
-    // 同步狀態（用於差異同步）：一次性抓取該設備下此地點所有目標人員的狀態
-    const stateMap = await personDeviceSyncStateService.getStatesForDevice(
-      deviceId,
-      targetList.map((p) => p.employeeNo),
+    const currentEmployeeNos = new Set(await fetchAllEmployeeNosFromDevice(deviceId));
+    const platformSyncedByDevice =
+      await personDeviceSyncStateService.getSyncedEmployeeNosByDeviceIds([deviceId]);
+    const { toSync, toAdd, toDelete } = buildDevicePersonSyncTargets(
+      currentEmployeeNos, targetList, targetEmployeeNos, platformSyncedByDevice.get(deviceId),
     );
-    if (reporter && typeof reporter === "object") {
-      reporter.__stateByEmployeeNo = stateMap;
+    if (toDelete.length) {
+      totalOps += toDelete.length;
+      reporter?.setTotals?.({ totalOps });
     }
+    const stateMap = await personDeviceSyncStateService.getStatesForDevice(deviceId, employeeNos);
 
-    let cached = deviceTargets.get(deviceId);
-    if (!cached?.currentEmployeeNos) {
-      try {
-        cached = buildDevicePersonSyncTargets(
-          new Set(await fetchAllEmployeeNosFromDeviceCached(deviceId)),
-          targetList,
-          targetEmployeeNos,
-          platformSyncedByDevice.get(Number(deviceId)),
-        );
-        deviceTargets.set(deviceId, cached);
-      } catch (err) {
-        const message = normalizeIsapiErrorMessage(toMessage(err));
-        logger.warn("ISAPI 讀取設備人員清單失敗（跳過該設備）", {
-          deviceId,
-          error: message,
-        });
-        warnings.push({
-          type: "sync",
-          ...(locationId != null ? { locationId } : {}),
-          deviceId,
-          deviceName: deviceNameById.get(Number(deviceId)) || null,
-          message: `讀取設備人員清單失敗：${message}`,
-        });
-        continue;
-      }
-    }
-
-    const { toSync, toAdd, toDelete } = cached;
     let personWriteCount = 0;
+    const personOptsBase = {
+      deviceNameById,
+      credentials: credentialsByDeviceId.get(Number(deviceId)),
+      validVariantByDevice,
+      stateByEmployeeNo: stateMap,
+    };
 
     for (const p of toAdd) {
       const startedAt = reporter?.startOp
@@ -1156,12 +1117,11 @@ async function syncAccessDevicesWithPersons(
           })
         : null;
       try {
-        // toAdd：代表設備端不存在該人員，即使 hash 沒變也不能略過（否則會「顯示成功但設備沒收到」）
+        // toAdd：設備缺人 → 強制 UserInfo＋憑證（含人臉），避免平台 hash 成功卻設備無臉
         await syncPersonToDevice(deviceId, p, warnings, reporter, {
+          ...personOptsBase,
           forceUserInfo: true,
-          deviceNameById,
-          credentials: credentialsByDeviceId.get(Number(deviceId)),
-          validVariantByDevice,
+          forceCredentials: true,
         });
         reporter?.finishOp?.({
           employeeNo: p.employeeNo,
@@ -1208,11 +1168,7 @@ async function syncAccessDevicesWithPersons(
           })
         : null;
       try {
-        await syncPersonToDevice(deviceId, p, warnings, reporter, {
-          deviceNameById,
-          credentials: credentialsByDeviceId.get(Number(deviceId)),
-          validVariantByDevice,
-        });
+        await syncPersonToDevice(deviceId, p, warnings, reporter, personOptsBase);
         reporter?.finishOp?.({
           employeeNo: p.employeeNo,
           deviceId,
@@ -1368,11 +1324,21 @@ async function syncAccessDevicesWithPersons(
         });
       }
     }
-
-    if (reporter && typeof reporter === "object") {
-      reporter.__stateByEmployeeNo = null;
-    }
-  }
+    return { ok: true };
+  }), { concurrency: DEVICE_CONCURRENCY });
+  results.forEach((result, index) => {
+    if (result.ok) return;
+    const deviceId = normalizedDeviceIds[index];
+    const message = normalizeIsapiErrorMessage(result.error);
+    logger.warn("ISAPI ??????", { deviceId, error: message });
+    warnings.push({
+      type: "sync",
+      ...(locationId != null ? { locationId } : {}),
+      deviceId,
+      deviceName: deviceNameById.get(deviceId) || null,
+      message,
+    });
+  });
 }
 
 /**
@@ -1778,66 +1744,58 @@ async function syncSinglePersonToAccessDevices(
   const deviceNameById = await getDeviceNameByIds(normalizedDeviceIds);
   const validVariantByDevice = options.validVariantByDevice || new Map();
   const employeeNo = String(person.employeeNo);
-  const stateMaps = await Promise.all(
-    normalizedDeviceIds.map((deviceId) =>
-      personDeviceSyncStateService.getStatesForDevice(deviceId, [employeeNo]),
-    ),
-  );
   for (let i = 0; i < normalizedDeviceIds.length; i++) {
     const deviceId = normalizedDeviceIds[i];
-    reporter?.markDevice?.({
-      deviceId,
-      deviceIndex: i + 1,
-      deviceTotal: normalizedDeviceIds.length,
-    });
-    if (reporter && typeof reporter === "object") {
-      reporter.__stateByEmployeeNo = stateMaps[i] || new Map();
-    }
-    const startedAt = reporter?.startOp
-      ? reporter.startOp({
+    await withDeviceWriteLock(deviceId, async () => {
+      reporter?.markDevice?.({
+        deviceId,
+        deviceIndex: i + 1,
+        deviceTotal: normalizedDeviceIds.length,
+      });
+      const stateByEmployeeNo = await personDeviceSyncStateService.getStatesForDevice(deviceId, [employeeNo]);
+      const startedAt = reporter?.startOp
+        ? reporter.startOp({
+            employeeNo,
+            deviceId,
+            action: "update",
+            stage: "person",
+          })
+        : null;
+      try {
+        await syncPersonToDevice(deviceId, person, warnings, reporter, {
+          forceUserInfo: Boolean(options.forceUserInfo),
+          deviceNameById,
+          credentials: credentialsByDeviceId.get(Number(deviceId)),
+          validVariantByDevice,
+          stateByEmployeeNo,
+        });
+        reporter?.finishOp?.({
           employeeNo,
           deviceId,
           action: "update",
           stage: "person",
-        })
-      : null;
-    try {
-      await syncPersonToDevice(deviceId, person, warnings, reporter, {
-        forceUserInfo: Boolean(options.forceUserInfo),
-        deviceNameById,
-        credentials: credentialsByDeviceId.get(Number(deviceId)),
-        validVariantByDevice,
-      });
-      reporter?.finishOp?.({
-        employeeNo,
-        deviceId,
-        action: "update",
-        stage: "person",
-        startedAt,
-        ok: true,
-      });
-    } catch (err) {
-      const message = normalizeIsapiErrorMessage(toMessage(err));
-      pushPersonSyncWarning(warnings, person, {
-        type: "update",
-        deviceId,
-        deviceName: deviceNameById.get(Number(deviceId)) || null,
-        message: `更新失敗：${message}`,
-      });
-      reporter?.finishOp?.({
-        employeeNo,
-        deviceId,
-        action: "update",
-        stage: "person",
-        startedAt,
-        ok: false,
-        message,
-      });
-    }
-    if (SYNC_DELAY_MS > 0) await delay(SYNC_DELAY_MS);
-  }
-  if (reporter && typeof reporter === "object") {
-    reporter.__stateByEmployeeNo = null;
+          startedAt,
+          ok: true,
+        });
+      } catch (err) {
+        const message = normalizeIsapiErrorMessage(toMessage(err));
+        pushPersonSyncWarning(warnings, person, {
+          type: "update",
+          deviceId,
+          deviceName: deviceNameById.get(Number(deviceId)) || null,
+          message: `更新失敗：${message}`,
+        });
+        reporter?.finishOp?.({
+          employeeNo,
+          deviceId,
+          action: "update",
+          stage: "person",
+          startedAt,
+          ok: false,
+          message,
+        });
+      }
+    });
   }
 }
 
@@ -1975,6 +1933,10 @@ async function removeSinglePersonFromAccessDevices(
   if (!normalizedDeviceIds.length || !no) return;
   const locationId =
     options.locationId != null ? Number(options.locationId) : null;
+  if (locationId != null) {
+    const { assertAccessControlDevicesExclusiveToLocation } = require("../location/locationSystemOps");
+    await assertAccessControlDevicesExclusiveToLocation(db.query, locationId, normalizedDeviceIds);
+  }
   const deviceNameById = await getDeviceNameByIds(normalizedDeviceIds);
 
   for (let i = 0; i < normalizedDeviceIds.length; i++) {
@@ -1993,14 +1955,16 @@ async function removeSinglePersonFromAccessDevices(
         })
       : null;
     try {
-      await deviceOp(
-        () =>
-          accessControlService.deleteUserInfo(deviceId, {
-            employeeNoList: [no],
-          }),
-        { deviceId, employeeNo: no, stage: "deleteUserInfo" },
-      );
-      await clearAccessSyncStatesForEmployees(deviceId, [no]);
+      await withDeviceWriteLock(deviceId, async () => {
+        await deviceOp(
+          () =>
+            accessControlService.deleteUserInfo(deviceId, {
+              employeeNoList: [no],
+            }),
+          { deviceId, employeeNo: no, stage: "deleteUserInfo" },
+        );
+        await clearAccessSyncStatesForEmployees(deviceId, [no]);
+      });
       reporter?.finishOp?.({
         employeeNo: no,
         deviceId,

@@ -8,6 +8,7 @@ const {
   normalizeIsapiErrorMessage,
   isTransientIsapiNetworkError,
   isPermanentFaceModelingError,
+  getRetryAfterMs,
 } = require("../../src/services/personnel/personnelIsapiErrorUtils");
 
 async function run() {
@@ -35,6 +36,13 @@ async function run() {
   assert.equal(isTransientIsapiNetworkError(new Error(friendly)), false);
   assert.equal(isPermanentFaceModelingError(friendly), true);
   assert.equal(isTransientIsapiNetworkError(new Error(unauthorized)), false);
+  const throttled = Object.assign(new Error("Too Many Requests"), {
+    statusCode: 429,
+    details: { retryAfterMs: 2000 },
+  });
+  assert.equal(isTransientIsapiNetworkError(throttled), true);
+  assert.equal(getRetryAfterMs(throttled), 2000);
+  assert.equal(getRetryAfterMs({ details: { retryAfterMs: 2 ** 31 } }), null);
 
   const deviceBusy =
     'Bad Request: {"statusCode":2,"statusString":"Device Busy","subStatusCode":"deviceBusy","errorCode":536870916,"errorMsg":"employeeNo"}';

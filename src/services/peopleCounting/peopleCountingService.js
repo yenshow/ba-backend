@@ -616,10 +616,9 @@ async function getAllSiteLogs(options = {}) {
       }
 
       // 各站取「足以構成全域 offset+limit」的最新列即可，避免每站拉滿 MAX
-      const perSiteLimit = Math.min(
-        ENTRY_EXIT_MAX_RECORDS,
-        Math.max(offsetNum + globalLimit, globalLimit),
-      );
+      const perSiteLimit = String(search ?? "").trim()
+        ? ENTRY_EXIT_MAX_RECORDS
+        : Math.min(ENTRY_EXIT_MAX_RECORDS, offsetNum + globalLimit);
       const perSiteOpts = {
         ...timeOpts,
         limit: perSiteLimit,

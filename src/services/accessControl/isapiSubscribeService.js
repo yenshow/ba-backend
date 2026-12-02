@@ -18,9 +18,10 @@ const {
 } = require("../peopleCounting/accessControlLogLabels");
 const {
   scheduleAccessEventCatchup,
-  noteSerialSeen,
+  primeAccessEventCatchup,
 } = require("./isapiAccessEventCatchupService");
 const { parseSerialNo } = require("./isapiAcsEventQuery");
+const { isImageBuffer } = require("../isapi/isapiEventBackfillCommon");
 const {
   isProcessableEvent,
   persistIsapiEvent,
@@ -140,7 +141,7 @@ function parseEventJson(jsonStr) {
 
 /**
  * 處理單一事件：寫入 DB（附圖由下一個 part 以「先 JSON 後圖」補上）
- * @returns {Promise<number|null>} 新插入的 isapi_access_events.id，供下一 part 補圖
+ * @returns {Promise<{ inserted: boolean, id?: number }>} 寫入結果（id 供下一 part 補圖）
  */
 async function handleEvent(parsed, deviceIp, deviceId = null) {
   const ac = parsed.AccessControllerEvent || {};
@@ -154,17 +155,13 @@ async function handleEvent(parsed, deviceIp, deviceId = null) {
     cardNo: parsed.cardNo ?? ac.cardNo ?? "",
   };
   if (serialNo != null) payload.serialNo = serialNo;
-  const { id } = await persistIsapiEvent({
+  return persistIsapiEvent({
     deviceId,
     deviceIp: parsed.ipAddress || deviceIp || "",
-    eventTime: parsed.dateTime || new Date().toISOString(),
+    eventTime: parsed.dateTime,
     eventType: parsed.eventType || "AccessControllerEvent",
     payload,
   });
-  if (id != null && deviceId != null && serialNo != null) {
-    noteSerialSeen(deviceId, serialNo);
-  }
-  return id ?? null;
 }
 
 /**
@@ -193,7 +190,7 @@ async function consumeEventStreamIncremental(
       return;
     }
     if (!isProcessableEvent(ac)) return;
-    const id = await handleEvent(parsed, deviceIp, deviceId);
+    const { id, inserted } = await handleEvent(parsed, deviceIp, deviceId);
     if (id && shouldQueueAccessEventPicture(ac)) {
       if (lastPendingFaceEventId != null) {
         logger.warn("[ISAPI] 前一人臉事件未收到附圖", {
@@ -204,11 +201,13 @@ async function consumeEventStreamIncremental(
       }
       lastPendingFaceEventId = id;
     }
-    scheduleAccessEventCatchup({
-      deviceId,
-      deviceIp: parsed.ipAddress || deviceIp || "",
-      hintSerialNo: parseSerialNo(parsed.serialNo ?? ac.serialNo),
-    });
+    if (inserted) {
+      scheduleAccessEventCatchup({
+        deviceId,
+        deviceIp: parsed.ipAddress || deviceIp || "",
+        hintSerialNo: parseSerialNo(parsed.serialNo ?? ac.serialNo),
+      });
+    }
     logger.debug("[ISAPI] 已寫入門禁事件", { deviceId, deviceIp });
   };
 
@@ -223,19 +222,16 @@ async function consumeEventStreamIncremental(
       const name =
         (headerStr.match(/Content-Disposition[^;]*name="([^"]+)"/i) ||
           [])[1] || "";
-      const rawBody = body
-        .toString("utf8")
-        .replace(/^\uFEFF/, "")
-        .trim();
-      if (
-        /application\/json/i.test(ct) ||
-        (rawBody.length > 0 && rawBody[0] === "{")
-      ) {
-        const parsed = parseEventJson(rawBody);
-        if (parsed) await processParsedEvent(parsed);
-        return;
+      const isJson = /application\/json/i.test(ct);
+      const isImage = /image/i.test(ct) || /\.(jpg|jpeg|png)$/i.test(name);
+      if (isJson || !isImage || !isImageBuffer(body)) {
+        const rawBody = body.toString("utf8").replace(/^\uFEFF/, "").trim();
+        if (isJson || rawBody.startsWith("{")) {
+          await processParsedEvent(parseEventJson(rawBody));
+          return;
+        }
       }
-      if (/image/i.test(ct) || /\.(jpg|jpeg|png)$/i.test(name)) {
+      if (isImage) {
         const eventId = lastPendingFaceEventId;
         if (eventId == null) {
           logger.warn("[ISAPI] 收到附圖但無待綁定事件", {
@@ -279,12 +275,14 @@ async function runSubscribeForDevice(deviceId, abortSignal) {
     await accessControlService.getDeviceAndClient(deviceId);
   const deviceIp = device.config?.host || "";
   await isapiTimeSyncService.syncOnConnect(device);
+  await primeAccessEventCatchup(deviceId);
 
   const res = await client.requestSubscribeStream(SUBSCRIBE_XML);
   const contentType = res.headers["content-type"] || "";
   const stream = res.data;
   connectedDeviceIds.add(deviceId);
   try {
+    scheduleAccessEventCatchup({ deviceId, deviceIp });
     await consumeEventStreamIncremental(
       stream,
       contentType,

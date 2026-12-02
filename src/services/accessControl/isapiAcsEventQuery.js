@@ -129,21 +129,27 @@ async function fetchAcsEvents(client, options) {
 }
 
 /**
- * 去重：device_id + serialNo（嚴格）。無 serialNo 則視為無法比對。
+ * 比對設備序號。有事件時間時一併比對，允許設備重置後重用序號。
  * @param {number} deviceId
  * @param {object} payload
  */
-async function findExistingAccessEvent(deviceId, payload) {
+async function findExistingAccessEvent(deviceId, payload, { query = db.query, eventTime = null } = {}) {
   const serial = parseSerialNo(payload?.serialNo);
   if (serial == null) return { id: null, hasPicture: false };
-  const rows = await db.query(
+  const rows = await query(
     `SELECT id, picture_path
      FROM isapi_access_events
      WHERE device_id = ?
-       AND COALESCE(payload->>'serialNo', '') = ?
+       AND (payload @> ?::jsonb OR payload @> ?::jsonb)
+       ${eventTime ? "AND event_time = ?::timestamptz" : ""}
      ORDER BY id
      LIMIT 1`,
-    [deviceId, String(serial)],
+    [
+      deviceId,
+      JSON.stringify({ serialNo: serial }),
+      JSON.stringify({ serialNo: String(serial) }),
+      ...(eventTime ? [eventTime] : []),
+    ],
   );
   const row = rows?.[0];
   if (!row) return { id: null, hasPicture: false };

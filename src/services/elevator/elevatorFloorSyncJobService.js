@@ -399,27 +399,30 @@ const toElevatorJobView = (stored) => {
 
 async function startLocationSyncJob(locationId, _userId) {
   const locId = Number(locationId);
-  if (Number.isFinite(locId) && locId > 0) {
-    const existing = await personSyncJobStore.findRunningJobByTypeAndLocation(
-      "elevator_sync_location",
-      locId,
-    );
-    if (existing) {
-      return { jobId: existing, reused: true };
-    }
-  }
-
   const jobId = randomJobId();
   const progress = { doneOps: 0, totalOps: 0, waitMessage: null };
 
-  await personSyncJobStore.createJob({
-    jobId,
-    jobType: "elevator_sync_location",
-    locationId: locId,
-    status: "queued",
-    progress,
-    itemsMeta: {},
-  });
+  if (Number.isFinite(locId) && locId > 0) {
+    const created = await personSyncJobStore.createOrReuseLocationScopedJob({
+      jobType: "elevator_sync_location",
+      locationId: locId,
+      jobId,
+      progress,
+      itemsMeta: {},
+    });
+    if (created.reused) {
+      return { jobId: created.jobId, reused: true };
+    }
+  } else {
+    await personSyncJobStore.createJob({
+      jobId,
+      jobType: "elevator_sync_location",
+      locationId: locId,
+      status: "queued",
+      progress,
+      itemsMeta: {},
+    });
+  }
 
   void (async () => {
     const job = {
@@ -449,7 +452,7 @@ async function startLocationSyncJob(locationId, _userId) {
       if (Number.isFinite(locId) && locId > 0) {
         job.progress.waitMessage = "等待人員同步釋放設備…";
         await job._flushProgress(true);
-        await personSyncJobConflictWait.waitForConflictingPersonSyncJobs(locId);
+        await personSyncJobConflictWait.waitForConflictingPersonSyncJobs(locId, { jobId });
         job.progress.waitMessage = null;
         await job._flushProgress(true);
       }

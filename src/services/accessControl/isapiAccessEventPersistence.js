@@ -3,6 +3,7 @@
  * 供訂閱串流與 backfill 共用；與 isapiSubscribeService 分離以避免循環依賴。
  */
 const db = require("../../database/db");
+const { findExistingAccessEvent, parseSerialNo } = require("./isapiAcsEventQuery");
 const logger = require("../../utils/logger").createLogger("ISAPI Subscribe");
 const { writeIsapiUploadPicture } = require("../../utils/isapiUploadPicture");
 const operationalEventService = require("../operationalEvents/operationalEventService");
@@ -54,22 +55,30 @@ async function persistIsapiEvent(options) {
 
   if (!isProcessableEvent(payload)) return { inserted: false };
 
-  const rows = await db.query(
-    `INSERT INTO isapi_access_events (device_id, device_ip, event_time, event_type, payload, file_count, picture_path)
-     VALUES (?, ?, ?, ?, ?, 0, NULL) RETURNING id`,
-    [
-      deviceId != null &&
-      Number.isFinite(Number(deviceId)) &&
-      Number(deviceId) > 0
-        ? Number(deviceId)
-        : null,
-      deviceIp,
-      eventTime || new Date().toISOString(),
-      eventType,
-      JSON.stringify(payload || {}),
-    ],
-  );
-  const id = rows?.[0]?.id ?? null;
+  const numericDeviceId = Number(deviceId);
+  const storedDeviceId = Number.isSafeInteger(numericDeviceId) && numericDeviceId > 0
+    ? numericDeviceId
+    : null;
+  const serialNo = parseSerialNo(payload.serialNo);
+  const insert = async (query) => {
+    const rows = await query(
+      `INSERT INTO isapi_access_events (device_id, device_ip, event_time, event_type, payload, file_count, picture_path)
+       VALUES (?, ?, ?, ?, ?, 0, NULL) RETURNING id`,
+      [storedDeviceId, deviceIp, eventTime || new Date().toISOString(), eventType, JSON.stringify(payload)],
+    );
+    return { inserted: true, id: rows?.[0]?.id ?? null, hasPicture: false };
+  };
+  const saved = storedDeviceId != null && serialNo != null
+    ? await db.transaction(async (query) => {
+      await query("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [
+        `isapi-access:${storedDeviceId}:${serialNo}`,
+      ]);
+      const existing = await findExistingAccessEvent(storedDeviceId, payload, { query, eventTime });
+      return existing.id != null ? { inserted: false, ...existing } : insert(query);
+    })
+    : await insert(db.query);
+  if (!saved.inserted) return saved;
+  const { id } = saved;
   const placeCtx = deviceId
     ? await loadPlaceContextByAccessDeviceId(deviceId)
     : { placeLabel: null, locationId: null, systemId: null, deviceRole: null };
@@ -125,7 +134,7 @@ async function persistIsapiEvent(options) {
       })
       .catch(() => {});
   }
-  return { inserted: true, id };
+  return saved;
 }
 
 /**

@@ -294,6 +294,19 @@ async function startServer() {
       await assertArchiveRuntimeAccess(db.pool);
     }
     await bootstrapRuntimeInfrastructure();
+    try {
+      const personSyncJobStore = require("./services/personnel/personSyncJobStore");
+      const interrupted = await personSyncJobStore.markInterruptedActiveJobs();
+      if (interrupted > 0) {
+        serverLogger.warn("啟動時標記中斷的人員／設備同步 job（可重試）", {
+          count: interrupted,
+        });
+      }
+    } catch (error) {
+      serverLogger.warn("標記中斷同步 job 失敗（略過）", {
+        error: error?.message || String(error),
+      });
+    }
     await licenseRuntimeService.reconcileBackgroundServices({ reason: "boot" });
 
     const httpServer = http.createServer(app);

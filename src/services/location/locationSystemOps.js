@@ -103,6 +103,45 @@ async function loadLocationContextForValidation(query, locationId) {
   return { name: rows[0].name, zoneId: rows[0].zone_id };
 }
 
+function getRosterDeviceIds(config) {
+  return [config?.entry_device_ids, config?.exit_device_ids, config?.device_ids]
+    .flatMap((ids) => Array.isArray(ids) ? ids : [])
+    .map(Number)
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+}
+
+async function assertAccessControlDevicesExclusiveToLocation(query, locationId, deviceIds, lock = false) {
+  const own = new Set(deviceIds);
+  if (!own.size) return;
+  if (lock) {
+    for (const id of [...own].sort((a, b) => a - b)) {
+      await query("SELECT pg_advisory_xact_lock(92017303, $1)", [id]);
+    }
+  }
+
+  const rows = await query(
+    `SELECT l.id AS location_id, l.name AS location_name, ls.system_type, ls.system_config
+     FROM active_location_systems ls
+     JOIN active_locations l ON l.id = ls.location_id
+     WHERE ls.system_type IN ('people_counting', 'roll_call')
+       AND ls.location_id <> $1`,
+    [Number(locationId)],
+  );
+  const conflict = rows.find((row) => {
+    const config = row.system_config;
+    const ids = row.system_type === "roll_call"
+      ? getRosterDeviceIds({ device_ids: config?.device_ids })
+      : getRosterDeviceIds({ entry_device_ids: config?.entry_device_ids, exit_device_ids: config?.exit_device_ids });
+    return ids.some((id) => own.has(id));
+  });
+  if (conflict) {
+    throwApiError(
+      C.PEOPLE_COUNTING_VALIDATION_FAILED,
+      `????????${conflict.location_name}???????????????????`,
+    );
+  }
+}
+
 async function validatePeopleCountingSystemIfNeeded(
   query,
   systemType,
@@ -153,6 +192,12 @@ async function validatePeopleCountingSystemIfNeeded(
         );
       }
     }
+    await assertAccessControlDevicesExclusiveToLocation(
+      query,
+      locationId,
+      getRosterDeviceIds(systemConfig),
+      true,
+    );
   }
   if (String(systemConfig?.data_source || "").trim() !== "isapi_camera") return;
   await assertCamerasHaveCategory(
@@ -775,6 +820,7 @@ async function createSystem(query, locationId, system) {
 
   if (systemType === "roll_call") {
     await assertRollCallAccessDevices(query, systemConfig.device_ids);
+    await assertAccessControlDevicesExclusiveToLocation(query, locationId, systemConfig.device_ids, true);
   }
 
   if (systemType === "vehicle_access") {
@@ -905,6 +951,7 @@ async function updateSystem(query, systemId, system) {
 
   if (targetSystemType === "roll_call") {
     await assertRollCallAccessDevices(query, systemConfig.device_ids);
+    await assertAccessControlDevicesExclusiveToLocation(query, vaLocationId, systemConfig.device_ids, true);
   }
 
   if (targetSystemType === "vehicle_access") {
@@ -1373,6 +1420,7 @@ async function updateLocationWithSystems(
 }
 
 module.exports = {
+  assertAccessControlDevicesExclusiveToLocation,
   peopleCountingRowConfigToMergeInput,
   shallowMergePeopleCountingConfig,
   buildSystemConfig,

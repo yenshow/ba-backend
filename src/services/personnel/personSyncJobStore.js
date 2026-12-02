@@ -43,7 +43,7 @@ const toJobRow = (r) => {
 
 const nowIso = () => new Date().toISOString();
 
-async function createJob(params) {
+async function createJob(params, query = db.query) {
   const jobId = String(params?.jobId || "").trim();
   if (!jobId) throwApiError(C.PERSONNEL_SYNC_JOB_INVALID_REQUEST,"jobId 必填");
   const jobType = assertIn(JOB_TYPES, params?.jobType, "jobType");
@@ -56,7 +56,7 @@ async function createJob(params) {
   const progress = params?.progress && typeof params.progress === "object" ? params.progress : {};
   const itemsMeta = params?.itemsMeta && typeof params.itemsMeta === "object" ? params.itemsMeta : {};
 
-  const [created] = await db.query(
+  const [created] = await query(
     `INSERT INTO person_sync_jobs (
        job_id, job_type, location_id, status,
        progress, items_meta,
@@ -67,7 +67,7 @@ async function createJob(params) {
     [jobId, jobType, locationId, status, JSON.stringify(progress), JSON.stringify(itemsMeta), nowIso()],
   );
 
-  return created ? toJobRow(created) : getJob(jobId);
+  return created ? toJobRow(created) : getJob(jobId, query);
 }
 
 async function updateJob(jobId, patch) {
@@ -116,10 +116,10 @@ async function updateJob(jobId, patch) {
   return toJobRow(updated);
 }
 
-async function getJob(jobId) {
+async function getJob(jobId, query = db.query) {
   const id = String(jobId || "").trim();
   if (!id) return null;
-  const rows = await db.query(`SELECT * FROM person_sync_jobs WHERE job_id = ?`, [id]);
+  const rows = await query(`SELECT * FROM person_sync_jobs WHERE job_id = ?`, [id]);
   return toJobRow(rows?.[0] || null);
 }
 
@@ -129,11 +129,11 @@ async function getJob(jobId) {
  * @param {number} locationId
  * @returns {Promise<string|null>} jobId
  */
-async function findRunningJobByTypeAndLocation(jobType, locationId) {
+async function findRunningJobByTypeAndLocation(jobType, locationId, query) {
   const type = String(jobType || "").trim();
   const locId = Number(locationId);
   if (!JOB_TYPES.has(type) || !Number.isFinite(locId) || locId <= 0) return null;
-  const rows = await db.query(
+  const rows = await query(
     `
       SELECT job_id
       FROM person_sync_jobs
@@ -146,6 +146,66 @@ async function findRunningJobByTypeAndLocation(jobType, locationId) {
     [type, Math.trunc(locId)],
   );
   return rows?.[0]?.job_id || null;
+}
+
+/** 地點 scoped job single-flight 用 advisory namespace */
+const LOCATION_JOB_LOCK_NS = 92017302;
+
+/**
+ * 原子建立地點 scoped sync job（避免查→建競態）
+ * @param {{
+ *   jobType: string,
+ *   locationId: number,
+ *   jobId: string,
+ *   progress?: object,
+ *   itemsMeta?: object,
+ * }} params
+ * @returns {Promise<{ jobId: string, reused: boolean }>}
+ */
+async function createOrReuseLocationScopedJob(params) {
+  const jobType = assertIn(JOB_TYPES, params?.jobType, "jobType");
+  const locId = Math.trunc(Number(params?.locationId));
+  const jobId = String(params?.jobId || "").trim();
+  if (!Number.isFinite(locId) || locId <= 0) {
+    throwApiError(C.PERSONNEL_SYNC_JOB_INVALID_REQUEST, "locationId 必填");
+  }
+  if (!jobId) throwApiError(C.PERSONNEL_SYNC_JOB_INVALID_REQUEST, "jobId 必填");
+
+  return db.transaction(async (query) => {
+    await query("SELECT pg_advisory_xact_lock(?, ?)", [
+      LOCATION_JOB_LOCK_NS,
+      locId,
+    ]);
+    const existing = await findRunningJobByTypeAndLocation(jobType, locId, query);
+    if (existing) return { jobId: existing, reused: true };
+    await createJob({ ...params, jobId, jobType, locationId: locId, status: "queued" }, query);
+    return { jobId, reused: false };
+  });
+}
+
+/**
+ * 將殘留 queued/running 標記為可重試中斷（進程重啟後無 worker）
+ * @returns {Promise<number>} 更新筆數
+ */
+async function markInterruptedActiveJobs() {
+  const payload = JSON.stringify({
+    code: "INTERRUPTED",
+    message:
+      "服務重啟，同步中斷；名單若已儲存仍有效，請重新同步（Step 2）依最新名單補送設備",
+    retryable: true,
+  });
+  const rows = await db.query(
+    `
+      UPDATE person_sync_jobs
+      SET status = 'completed',
+          finished_at = COALESCE(finished_at, NOW()),
+          error = COALESCE(error, '{}'::jsonb) || ?::jsonb
+      WHERE status IN ('queued', 'running')
+      RETURNING job_id
+    `,
+    [payload],
+  );
+  return Array.isArray(rows) ? rows.length : 0;
 }
 
 async function bumpItemsMetaCounter(jobId, key, n = 1) {
@@ -265,7 +325,8 @@ module.exports = {
   createJob,
   updateJob,
   getJob,
-  findRunningJobByTypeAndLocation,
+  createOrReuseLocationScopedJob,
+  markInterruptedActiveJobs,
 
   appendItem,
   listItems,

@@ -17,6 +17,9 @@ function normalizeIsapiErrorMessage(raw) {
   if (/deviceBusy|Device Busy/i.test(msg)) {
     return "設備忙碌中（Device Busy），請稍後重試";
   }
+  if (/\b429\b/.test(msg) && /HTTP|status/i.test(msg)) {
+    return "設備回應過於頻繁（HTTP 429），請稍後重試";
+  }
   if (
     /SubpicAnalysisModelingError/i.test(msg) ||
     /saveFacePic/i.test(msg)
@@ -69,6 +72,11 @@ function isDeviceBusyError(errOrMessage) {
   return /deviceBusy|Device Busy/i.test(msg);
 }
 
+function getIsapiHttpStatus(err) {
+  const status = Number(err?.statusCode ?? err?.details?.status ?? err?.response?.status);
+  return Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+}
+
 /**
  * 是否為設備／網路暫態錯誤（可重試）。業務永久錯（建模失敗、工號格式、401）不重試。
  * @param {unknown} errOrMessage
@@ -92,6 +100,10 @@ function isTransientIsapiNetworkError(errOrMessage) {
   ) {
     return false;
   }
+  // 設備 HTTP 429（非平台 RATE_LIMIT_EXCEEDED）
+  if (getIsapiHttpStatus(err) === 429) return true;
+  if (/\bHTTP\s*429\b/i.test(msg) || /:\s*429\b/.test(msg)) return true;
+
   const code = err?.code != null ? String(err.code) : "";
   if (code && TRANSIENT_NETWORK_CODES.has(code)) return true;
   if (/socket hang up/i.test(msg)) return true;
@@ -106,6 +118,12 @@ function isTransientIsapiNetworkError(errOrMessage) {
     return true;
   }
   return false;
+}
+
+/** @param {unknown} err */
+function getRetryAfterMs(err) {
+  const ms = Number(err?.details?.retryAfterMs ?? NaN);
+  return Number.isFinite(ms) && ms >= 0 && ms <= 2_147_483_647 ? ms : null;
 }
 
 function parseErrorBag(raw) {
@@ -148,6 +166,8 @@ module.exports = {
   isPermanentCardEmployeeNoError,
   isDeviceBusyError,
   isTransientIsapiNetworkError,
+  getIsapiHttpStatus,
+  getRetryAfterMs,
   readStepErrorMessage,
   mergeStepErrorMessage,
 };
