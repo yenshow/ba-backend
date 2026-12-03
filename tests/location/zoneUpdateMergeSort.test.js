@@ -102,6 +102,61 @@ test("updateZone: 無 id 同名仍走 create（同名合併規則）", async (t)
   assert.equal(createArgs[0].location.id, undefined);
 });
 
+test("updateZone: 改名合併時僅送 name 仍搬移來源區全部地點", async (t) => {
+  const zoneMoves = [];
+  t.mock.method(db, "query", async (sql, params) => {
+    if (String(sql).includes("FROM active_zones WHERE id")) {
+      return [{ id: 10, name: "舊名" }];
+    }
+    if (String(sql).includes("FROM active_zones WHERE name")) {
+      return [{ id: 20 }];
+    }
+    return [];
+  });
+  t.mock.method(systemOps, "updateLocationWithSystems", async () => {
+    throw new Error("僅改名合併不應更新 systems");
+  });
+  t.mock.method(systemOps, "createLocationWithSystems", async () => {
+    throw new Error("僅改名合併不應 create");
+  });
+  t.mock.method(systemOps, "assertPayloadAccessControlDeviceExclusivity", async () => {});
+  t.mock.method(db, "transaction", async (fn) => {
+    const query = async (sql, params) => {
+      if (
+        String(sql).includes("SELECT id, name FROM active_locations WHERE zone_id")
+      ) {
+        return [
+          { id: 1, name: "A" },
+          { id: 2, name: "B" },
+        ];
+      }
+      if (String(sql).includes("SELECT id FROM active_locations") && String(sql).includes("name =")) {
+        return [];
+      }
+      if (String(sql).includes("SET zone_id")) {
+        zoneMoves.push({ targetZoneId: params[0], locationId: params[1] });
+        return [];
+      }
+      return [];
+    };
+    return fn(query);
+  });
+
+  try {
+    await updateZone(10, { name: "目標區" }, 1);
+  } catch {
+    // getZoneById mock 不完整可忽略
+  }
+
+  assert.deepEqual(
+    zoneMoves.map((m) => [m.targetZoneId, m.locationId]),
+    [
+      [20, 1],
+      [20, 2],
+    ],
+  );
+});
+
 test("updateZone: 依 payload 陣列順序重寫 sort_order（原序 1,2,3）", async (t) => {
   const sortWrites = [];
   t.mock.method(db, "query", async (sql) => {

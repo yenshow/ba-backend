@@ -35,11 +35,21 @@ const {
 
 const deviceLogger = logger.createLogger("deviceService");
 
+const {
+  isSoyalLinkCategory,
+} = require("../../constants/soyalLinkDevice");
+
 /** 依型號 category_code=nvr 對齊 config.is_nvr */
 const applyCameraNvrFlagFromModel = (config, categoryCode) => {
   if (!config || typeof config !== "object") return;
   const isNvrCategory = String(categoryCode || "").trim().toLowerCase() === "nvr";
   config.is_nvr = isNvrCategory;
+};
+
+/** 依型號 category_code=soyal_701 對齊 config.is_soyal_link */
+const applySoyalLinkFlagFromModel = (config, categoryCode) => {
+  if (!config || typeof config !== "object") return;
+  config.is_soyal_link = isSoyalLinkCategory(categoryCode);
 };
 
 const parseEnabledFlag = (value, fallback = true) => {
@@ -501,6 +511,9 @@ async function createDevice(deviceData, userId) {
     if (typeCode === "camera") {
       applyCameraNvrFlagFromModel(config, modelCategoryCode);
     }
+    if (typeCode === "access_control") {
+      applySoyalLinkFlagFromModel(config, modelCategoryCode);
+    }
 
     const { featureKey } = licenseQuotaService.applyQuotaFeatureToConfig({
       typeCode,
@@ -669,6 +682,19 @@ async function createDevice(deviceData, userId) {
       userId,
     });
 
+    if (String(deviceResult?.device?.type_code || "") === "access_control") {
+      try {
+        const { soyalPollerService } = require("../accessControl/soyal");
+        await soyalPollerService.reconcile();
+      } catch (e) {
+        deviceLogger.warn("701 poller reconcile 失敗（createDevice）", {
+          deviceId: deviceResult?.device?.id,
+          error: e?.message || String(e),
+          module: "deviceService",
+        });
+      }
+    }
+
     if (String(deviceResult?.device?.type_code || "") === "video_intercom") {
       try {
         const licenseRuntimeService = require("../license/licenseRuntimeService");
@@ -806,6 +832,9 @@ async function updateDevice(id, deviceData, userId) {
       }
       if (typeCode === "camera") {
         applyCameraNvrFlagFromModel(config, modelCategoryCode);
+      }
+      if (typeCode === "access_control") {
+        applySoyalLinkFlagFromModel(config, modelCategoryCode);
       }
 
       const { featureKey } = licenseQuotaService.applyQuotaFeatureToConfig({
@@ -1030,6 +1059,21 @@ async function updateDevice(id, deviceData, userId) {
       }
     }
 
+    if (
+      String(updatedDevice?.device?.type_code || "") === "access_control" ||
+      String(existingDevice?.type_code || "") === "access_control"
+    ) {
+      try {
+        const { soyalPollerService } = require("../accessControl/soyal");
+        await soyalPollerService.reconcile();
+      } catch (e) {
+        deviceLogger.warn("701 poller reconcile 失敗（updateDevice）", {
+          deviceId: updatedDevice?.device?.id,
+          error: e?.message || String(e),
+        });
+      }
+    }
+
     return { ...updatedDevice, device: apiDevice };
   } catch (error) {
     rethrowIfApiError(error);
@@ -1061,6 +1105,7 @@ async function deleteDevice(id, userId = null) {
 
     const isCamera = String(devices[0]?.type_code || "").toLowerCase() === "camera";
     const isVideoIntercom = String(devices[0]?.type_code || "") === "video_intercom";
+    const isAccessControl = String(devices[0]?.type_code || "") === "access_control";
 
     const archived = await db.query(
       "UPDATE devices SET archived_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL RETURNING id",
@@ -1081,6 +1126,18 @@ async function deleteDevice(id, userId = null) {
         error: e?.message || String(e),
         module: "deviceService",
       });
+    }
+
+    if (isAccessControl) {
+      try {
+        const { soyalPollerService } = require("../accessControl/soyal");
+        await soyalPollerService.reconcile();
+      } catch (e) {
+        deviceLogger.warn("701 poller reconcile 失敗（deleteDevice）", {
+          deviceId: id,
+          error: e?.message || String(e),
+        });
+      }
     }
 
     if (isVideoIntercom) {

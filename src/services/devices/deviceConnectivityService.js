@@ -101,6 +101,27 @@ function markDeviceOffline(deviceId, { broadcast = false } = {}) {
   return { deviceId: id, changed, status: nextStatus };
 }
 
+/** 701 poller／探活成功時標 online（可廣播 WS）。 */
+function markDeviceOnline(deviceId, { broadcast = false } = {}) {
+  const id = Number(deviceId);
+  if (!Number.isFinite(id) || id <= 0) {
+    return { deviceId: id, changed: false };
+  }
+  const { prevStatus, nextStatus } = setStatus(id, "online");
+  const changed = prevStatus !== nextStatus;
+  if (broadcast && changed) {
+    websocketService.emitBatchDeviceStatus([
+      {
+        system: "device",
+        sourceId: id,
+        deviceId: id,
+        status: nextStatus,
+      },
+    ]);
+  }
+  return { deviceId: id, changed, status: nextStatus };
+}
+
 function bumpFail(deviceId) {
   const prev = statusByDeviceId.get(deviceId);
   const prevFail = prev?.failCount ?? 0;
@@ -417,6 +438,17 @@ async function checkSingleDeviceConnectivity(deviceRow) {
   }
 
   if (typeCode === "access_control") {
+    const { isSoyalLinkDevice } = require("../../constants/soyalLinkDevice");
+    if (
+      isSoyalLinkDevice({
+        config: cfg,
+        model_category_code:
+          deviceRow?.model_category_code || deviceRow?.category_code,
+      })
+    ) {
+      // 701ServerSQL：由 soyalPoller 探活回寫；此處略過 ISAPI digest
+      return { deviceId, ok: true, skipped: true, nextStatus: null };
+    }
     const p = Promise.race([
       isapiHealthCheck(cfg, { defaultPort: 80 }),
       new Promise((_, reject) =>
@@ -715,6 +747,7 @@ module.exports = {
   checkAndBroadcastConnectivityByDeviceIds,
   getConnectivitySnapshot,
   markDeviceOffline,
+  markDeviceOnline,
   _internal: {
     statusByDeviceId,
     rtspOptionsProbe,

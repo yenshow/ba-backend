@@ -103,44 +103,16 @@ async function loadLocationContextForValidation(query, locationId) {
   return { name: rows[0].name, zoneId: rows[0].zone_id };
 }
 
-function getRosterDeviceIds(config) {
-  return [config?.entry_device_ids, config?.exit_device_ids, config?.device_ids]
-    .flatMap((ids) => Array.isArray(ids) ? ids : [])
-    .map(Number)
-    .filter((id) => Number.isSafeInteger(id) && id > 0);
-}
-
-async function assertAccessControlDevicesExclusiveToLocation(query, locationId, deviceIds, lock = false) {
-  const own = new Set(deviceIds);
-  if (!own.size) return;
-  if (lock) {
-    for (const id of [...own].sort((a, b) => a - b)) {
-      await query("SELECT pg_advisory_xact_lock(92017303, $1)", [id]);
-    }
-  }
-
-  const rows = await query(
-    `SELECT l.id AS location_id, l.name AS location_name, ls.system_type, ls.system_config
-     FROM active_location_systems ls
-     JOIN active_locations l ON l.id = ls.location_id
-     WHERE ls.system_type IN ('people_counting', 'roll_call')
-       AND ls.location_id <> $1`,
-    [Number(locationId)],
-  );
-  const conflict = rows.find((row) => {
-    const config = row.system_config;
-    const ids = row.system_type === "roll_call"
-      ? getRosterDeviceIds({ device_ids: config?.device_ids })
-      : getRosterDeviceIds({ entry_device_ids: config?.entry_device_ids, exit_device_ids: config?.exit_device_ids });
-    return ids.some((id) => own.has(id));
-  });
-  if (conflict) {
-    throwApiError(
-      C.PEOPLE_COUNTING_VALIDATION_FAILED,
-      `????????${conflict.location_name}???????????????????`,
-    );
-  }
-}
+const {
+  assertAccessControlDevicesExclusiveToLocation,
+  assertPayloadAccessControlDeviceExclusivity,
+  rosterDeviceIdsFromStoredConfig,
+} = require("./accessControlDeviceExclusivity");
+const {
+  assertSoyalEndpointsExclusiveToLocation,
+  assertPayloadSoyalEndpointExclusivity,
+  endpointsFromStoredConfig: soyalEndpointsFromStoredConfig,
+} = require("./soyalEndpointExclusivity");
 
 async function validatePeopleCountingSystemIfNeeded(
   query,
@@ -148,6 +120,7 @@ async function validatePeopleCountingSystemIfNeeded(
   systemConfig,
   locationId,
   isUpdate,
+  options = {},
 ) {
   if (systemType !== "people_counting") return;
   const ctx = await loadLocationContextForValidation(query, locationId);
@@ -192,12 +165,36 @@ async function validatePeopleCountingSystemIfNeeded(
         );
       }
     }
-    await assertAccessControlDevicesExclusiveToLocation(
-      query,
-      locationId,
-      getRosterDeviceIds(systemConfig),
-      true,
+    const accessDeviceIds = rosterDeviceIdsFromStoredConfig(
+      "people_counting",
+      systemConfig,
     );
+    await assertAccessControlDevicesExist(
+      query,
+      accessDeviceIds,
+      "人流統計只能綁定門禁機",
+    );
+    if (!options.skipAccessControlDeviceExclusivity) {
+      await assertAccessControlDevicesExclusiveToLocation(
+        query,
+        locationId,
+        accessDeviceIds,
+        { lock: true },
+      );
+    }
+  }
+  if (String(systemConfig?.data_source || "").trim() === "soyal") {
+    const endpoints = soyalEndpointsFromStoredConfig(
+      "people_counting",
+      systemConfig,
+    );
+    if (!options.skipSoyalEndpointExclusivity) {
+      await assertSoyalEndpointsExclusiveToLocation(
+        query,
+        locationId,
+        endpoints,
+      );
+    }
   }
   if (String(systemConfig?.data_source || "").trim() !== "isapi_camera") return;
   await assertCamerasHaveCategory(
@@ -212,8 +209,6 @@ async function validatePeopleCountingSystemIfNeeded(
       ...(Array.isArray(systemConfig.exit_camera_device_ids)
         ? systemConfig.exit_camera_device_ids
         : []),
-      systemConfig.entry_event_camera_device_id,
-      systemConfig.exit_event_camera_device_id,
     ],
     CAMERA_CATEGORY_PEOPLE_COUNTING,
     C.PEOPLE_COUNTING_VALIDATION_FAILED,
@@ -253,6 +248,10 @@ function peopleCountingRowConfigToMergeInput(raw) {
     preferRegion: c.prefer_region,
     cameraMode: c.camera_mode,
     statsResetAt: c.stats_reset_at ?? c.statsResetAt,
+    logDisplayColumns: c.log_display_columns,
+    dashboardLayout: c.dashboard_layout,
+    statLabels: c.stat_labels,
+    faceSimilarityThreshold: c.face_similarity_threshold,
     entryEventCameraDeviceId: parseOptionalEventCameraDeviceId(
       c.entry_event_camera_device_id,
     ),
@@ -265,6 +264,12 @@ function peopleCountingRowConfigToMergeInput(raw) {
     exitEventCameraNvrTrackId: parseOptionalEventCameraNvrTrackId(
       c.exit_event_camera_nvr_track_id,
     ),
+    ...(() => {
+      const {
+        toApiSoyalBindings,
+      } = require("../accessControl/soyal/soyalMappingUtils");
+      return toApiSoyalBindings(c);
+    })(),
   };
 }
 
@@ -510,39 +515,49 @@ function buildSystemConfig(systemType, config) {
       const {
         parsePeopleCountingConfigFields,
         CAMERA_MODE,
+        DATA_SOURCE,
         normalizeDashboardLayout,
+        normalizePeopleCountingDataSource,
       } = require("../peopleCounting/peopleCountingConfig");
       const resetFields = parsePeopleCountingConfigFields(config);
       const isFace = resetFields.cameraMode === CAMERA_MODE.FACE_RECOGNITION;
-      const isAccessControl = config.dataSource === "access_control";
+      const dataSource = normalizePeopleCountingDataSource(config.dataSource);
+      const isAccessControl = dataSource === DATA_SOURCE.ACCESS_CONTROL;
+      const isYscp = dataSource === DATA_SOURCE.YSCP;
       const entryEventCam = parseOptionalEventCameraDeviceId(
         config.entryEventCameraDeviceId,
       );
       const exitEventCam = parseOptionalEventCameraDeviceId(
         config.exitEventCameraDeviceId,
       );
+      const {
+        toStoredSoyalBindings,
+      } = require("../accessControl/soyal/soyalMappingUtils");
+      const soyalBindings = toStoredSoyalBindings({ ...config, dataSource });
       return {
         person_group_ids: config.personGroupIds || [],
-        entry_door_ids: Array.isArray(config.entryDoorIds)
-          ? config.entryDoorIds
+        // 非對應來源清空，避免殘留 ID 誤觸跨地點排他
+        entry_door_ids: isYscp ? ensureIntArray(config.entryDoorIds) : [],
+        exit_door_ids: isYscp ? ensureIntArray(config.exitDoorIds) : [],
+        data_source: dataSource,
+        entry_device_ids: isAccessControl
+          ? ensureIntArray(config.entryDeviceIds)
           : [],
-        exit_door_ids: Array.isArray(config.exitDoorIds)
-          ? config.exitDoorIds
+        exit_device_ids: isAccessControl
+          ? ensureIntArray(config.exitDeviceIds)
           : [],
-        data_source: config.dataSource || "yscp",
-        entry_device_ids: Array.isArray(config.entryDeviceIds)
-          ? config.entryDeviceIds
-          : [],
-        exit_device_ids: Array.isArray(config.exitDeviceIds)
-          ? config.exitDeviceIds
-          : [],
-        camera_device_ids: isFace ? [] : resetFields.cameraDeviceIds,
-        entry_camera_device_ids: isFace
-          ? resetFields.entryCameraDeviceIds
-          : [],
-        exit_camera_device_ids: isFace
-          ? resetFields.exitCameraDeviceIds
-          : [],
+        camera_device_ids:
+          dataSource === "isapi_camera" && !isFace
+            ? resetFields.cameraDeviceIds
+            : [],
+        entry_camera_device_ids:
+          dataSource === "isapi_camera" && isFace
+            ? resetFields.entryCameraDeviceIds
+            : [],
+        exit_camera_device_ids:
+          dataSource === "isapi_camera" && isFace
+            ? resetFields.exitCameraDeviceIds
+            : [],
         camera_channel_id: 1,
         prefer_region: config.preferRegion ?? false,
         camera_mode: resetFields.cameraMode,
@@ -569,6 +584,7 @@ function buildSystemConfig(systemType, config) {
             config.exitEventCameraNvrTrackId,
           ),
         }),
+        ...soyalBindings,
         ...pickStoredStatLabels(config, "people_counting"),
       };
     }
@@ -767,6 +783,36 @@ async function validateIntercomConfig(query, systemConfig, { excludeSystemId = n
   }
 }
 
+async function assertAccessControlDevicesExist(
+  query,
+  deviceIds,
+  typeMismatchMessage,
+) {
+  const ids = [
+    ...new Set(
+      (Array.isArray(deviceIds) ? deviceIds : [])
+        .map((id) => Number(id))
+        .filter((n) => Number.isFinite(n) && n > 0)
+        .map((n) => Math.trunc(n)),
+    ),
+  ];
+  if (ids.length === 0) return;
+  const rows = await query(
+    `SELECT id, type_code FROM active_devices WHERE id = ANY($1::int[])`,
+    [ids],
+  );
+  const byId = new Map((rows || []).map((row) => [Number(row.id), row]));
+  for (const id of ids) {
+    const row = byId.get(id);
+    if (!row) {
+      throwApiError(C.LOCATION_DEVICE_NOT_FOUND, `門禁機不存在：${id}`);
+    }
+    if (row.type_code !== "access_control") {
+      throwApiError(C.VALIDATION_REQUIRED, typeMismatchMessage);
+    }
+  }
+}
+
 async function assertRollCallAccessDevices(query, deviceIds) {
   const ids = [
     ...new Set(
@@ -779,27 +825,19 @@ async function assertRollCallAccessDevices(query, deviceIds) {
   if (ids.length === 0) {
     throwApiError(C.VALIDATION_REQUIRED, "時段簽到地點必須綁定至少一台門禁機");
   }
-  const rows = await query(
-    `SELECT id, type_code FROM active_devices WHERE id = ANY($1::int[])`,
-    [ids],
+  await assertAccessControlDevicesExist(
+    query,
+    ids,
+    "時段簽到只能綁定門禁機",
   );
-  const byId = new Map((rows || []).map((row) => [Number(row.id), row]));
-  for (const id of ids) {
-    const row = byId.get(id);
-    if (!row) {
-      throwApiError(C.LOCATION_DEVICE_NOT_FOUND, `門禁機不存在：${id}`);
-    }
-    if (row.type_code !== "access_control") {
-      throwApiError(C.VALIDATION_REQUIRED, "時段簽到只能綁定門禁機");
-    }
-  }
 }
 
 /**
  * 建立系統（用於事務內部）
  */
-async function createSystem(query, locationId, system) {
+async function createSystem(query, locationId, system, options = {}) {
   const { systemType, config = {} } = system;
+  const skipExclusivity = options.skipAccessControlDeviceExclusivity === true;
 
   assertValidSystemType(systemType);
 
@@ -820,7 +858,14 @@ async function createSystem(query, locationId, system) {
 
   if (systemType === "roll_call") {
     await assertRollCallAccessDevices(query, systemConfig.device_ids);
-    await assertAccessControlDevicesExclusiveToLocation(query, locationId, systemConfig.device_ids, true);
+    if (!skipExclusivity) {
+      await assertAccessControlDevicesExclusiveToLocation(
+        query,
+        locationId,
+        systemConfig.device_ids,
+        { lock: true },
+      );
+    }
   }
 
   if (systemType === "vehicle_access") {
@@ -836,6 +881,7 @@ async function createSystem(query, locationId, system) {
     systemConfig,
     locationId,
     false,
+    { skipAccessControlDeviceExclusivity: skipExclusivity },
   );
   await assertIoModuleAddresses(query, systemType, systemConfig);
 
@@ -888,8 +934,9 @@ async function createSystem(query, locationId, system) {
 /**
  * 更新系統（用於事務內部）
  */
-async function updateSystem(query, systemId, system) {
+async function updateSystem(query, systemId, system, options = {}) {
   const { systemType, config } = system;
+  const skipExclusivity = options.skipAccessControlDeviceExclusivity === true;
 
   // 檢查系統是否存在
   const existing = await query(
@@ -951,7 +998,14 @@ async function updateSystem(query, systemId, system) {
 
   if (targetSystemType === "roll_call") {
     await assertRollCallAccessDevices(query, systemConfig.device_ids);
-    await assertAccessControlDevicesExclusiveToLocation(query, vaLocationId, systemConfig.device_ids, true);
+    if (!skipExclusivity && vaLocationId != null) {
+      await assertAccessControlDevicesExclusiveToLocation(
+        query,
+        vaLocationId,
+        systemConfig.device_ids,
+        { lock: true },
+      );
+    }
   }
 
   if (targetSystemType === "vehicle_access") {
@@ -973,6 +1027,7 @@ async function updateSystem(query, systemId, system) {
       systemConfig,
       vaLocationId,
       true,
+      { skipAccessControlDeviceExclusivity: skipExclusivity },
     );
   }
   await assertIoModuleAddresses(query, targetSystemType, systemConfig);
@@ -1256,10 +1311,10 @@ async function createLocationWithSystems(
 
     if (existingSystem.length > 0) {
       // 系統已存在，更新它
-      await updateSystem(query, existingSystem[0].id, system);
+      await updateSystem(query, existingSystem[0].id, system, options);
     } else {
       // 系統不存在，建立新系統
-      await createSystem(query, locationId, system);
+      await createSystem(query, locationId, system, options);
     }
   }
 
@@ -1386,15 +1441,15 @@ async function updateLocationWithSystems(
       // 決定是更新還是創建
       if (systemId && existingSystemIds.has(systemId)) {
         // 情況1: 有 id 且存在於資料庫中，直接更新
-        await updateSystem(query, parseInt(systemId), system);
+        await updateSystem(query, parseInt(systemId), system, options);
         updatedSystemIds.add(systemId);
       } else if (existingSystemIdByType) {
         // 情況2: 沒有 id 或 id 不存在，但該 system_type 已存在，更新現有系統
-        await updateSystem(query, existingSystemIdByType, system);
+        await updateSystem(query, existingSystemIdByType, system, options);
         updatedSystemIds.add(String(existingSystemIdByType));
       } else {
         // 情況3: 該 system_type 不存在，創建新系統
-        const newSystemId = await createSystem(query, locationId, system);
+        const newSystemId = await createSystem(query, locationId, system, options);
         updatedSystemIds.add(String(newSystemId));
       }
     }
@@ -1421,6 +1476,9 @@ async function updateLocationWithSystems(
 
 module.exports = {
   assertAccessControlDevicesExclusiveToLocation,
+  assertPayloadAccessControlDeviceExclusivity,
+  assertSoyalEndpointsExclusiveToLocation,
+  assertPayloadSoyalEndpointExclusivity,
   peopleCountingRowConfigToMergeInput,
   shallowMergePeopleCountingConfig,
   buildSystemConfig,

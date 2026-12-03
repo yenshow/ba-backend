@@ -203,15 +203,10 @@ const validateDeviceConfig = (config, typeCode) => {
       }
       break;
 
-    case "access_control":
+    case "access_control": {
+      const isSoyal = config.is_soyal_link === true;
       if (!config.host || typeof config.host !== "string") {
         deviceConfigInvalid("access_control 類型需要 host (string)");
-      }
-      if (!config.username || typeof config.username !== "string") {
-        deviceConfigInvalid("access_control 類型需要 username (string)");
-      }
-      if (!config.password || typeof config.password !== "string") {
-        deviceConfigInvalid("access_control 類型需要 password (string)");
       }
       if (config.port !== undefined && config.port !== null) {
         const p = Number(config.port);
@@ -221,7 +216,39 @@ const validateDeviceConfig = (config, typeCode) => {
           );
         }
       }
+      if (isSoyal) {
+        config.is_soyal_link = true;
+        const login =
+          (typeof config.loginUser === "string" && config.loginUser.trim()) ||
+          (typeof config.username === "string" && config.username.trim()) ||
+          "";
+        if (!login) {
+          deviceConfigInvalid("701ServerSQL 需要登入帳號 (loginUser／username)");
+        }
+        config.username = login;
+        config.loginUser = login;
+        if (config.password == null || config.password === "") {
+          config.password = "";
+        }
+        const area = Number(config.area);
+        config.area = Number.isFinite(area) ? Math.trunc(area) : 0;
+        let nodeStart = Number(config.nodeStart ?? config.node_start);
+        if (!Number.isFinite(nodeStart) || nodeStart < 1) nodeStart = 1;
+        let nodeEnd = Number(config.nodeEnd ?? config.node_end);
+        if (!Number.isFinite(nodeEnd) || nodeEnd < nodeStart) nodeEnd = nodeStart;
+        config.nodeStart = Math.min(254, Math.trunc(nodeStart));
+        config.nodeEnd = Math.min(254, Math.trunc(nodeEnd));
+        if (config.port == null) config.port = 1631;
+        break;
+      }
+      if (!config.username || typeof config.username !== "string") {
+        deviceConfigInvalid("access_control 類型需要 username (string)");
+      }
+      if (!config.password || typeof config.password !== "string") {
+        deviceConfigInvalid("access_control 類型需要 password (string)");
+      }
       break;
+    }
 
     case "video_intercom": {
       const unitType = String(config.unitType || "").trim();

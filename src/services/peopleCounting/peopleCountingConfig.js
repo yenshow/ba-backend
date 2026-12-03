@@ -5,6 +5,26 @@ const { resolveStatsTimeRange } = require("../entryExit/resolveTimeOptions");
 const { parseStatsResetAtField } = require("../entryExit/locationStatsReset");
 const { ensureIntArray } = require("../location/locationShared");
 
+/** 人流 data_source（與前端／locationSystemOps 對齊；勿把 soyal 回落成 yscp） */
+const DATA_SOURCE = Object.freeze({
+  YSCP: "yscp",
+  ACCESS_CONTROL: "access_control",
+  ISAPI_CAMERA: "isapi_camera",
+  SOYAL: "soyal",
+});
+
+/**
+ * @param {unknown} raw
+ * @returns {"yscp"|"access_control"|"isapi_camera"|"soyal"}
+ */
+function normalizePeopleCountingDataSource(raw) {
+  const s = String(raw ?? "").trim();
+  if (s === DATA_SOURCE.ACCESS_CONTROL) return DATA_SOURCE.ACCESS_CONTROL;
+  if (s === DATA_SOURCE.ISAPI_CAMERA) return DATA_SOURCE.ISAPI_CAMERA;
+  if (s === DATA_SOURCE.SOYAL) return DATA_SOURCE.SOYAL;
+  return DATA_SOURCE.YSCP;
+}
+
 /** isapi_camera：人流統計（分區）｜人臉辨識（人員群組＋進／出攝影機） */
 const CAMERA_MODE = Object.freeze({
   PEOPLE_COUNTING: "people_counting",
@@ -220,9 +240,11 @@ function enrichOptionsWithStatsReset(cfg, options = {}) {
 }
 
 module.exports = {
+  DATA_SOURCE,
   CAMERA_MODE,
   DASHBOARD_LAYOUT,
   DEFAULT_FACE_SIMILARITY_THRESHOLD,
+  normalizePeopleCountingDataSource,
   normalizeCameraMode,
   normalizeDashboardLayout,
   isFaceRecognitionCameraMode,

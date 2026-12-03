@@ -26,6 +26,9 @@ const {
 } = require("../rollCall/rollCallScheduler");
 const lightingSchedule = require("../lighting/lightingScheduleService");
 const hvacSchedule = require("../hvac/hvacScheduleService");
+const {
+  soyalPollerService,
+} = require("../accessControl/soyal");
 
 let elevatorArmed = false;
 let intercomArmed = false;
@@ -126,6 +129,14 @@ const reconcileBackgroundServices = async ({
   const isapi = await isapiSubscribeHub.reconcile({ licensedFeatures: features });
   const elevator = await reconcileElevatorSdk(features);
   const intercom = await reconcileIntercomSdk(features);
+  let soyal = { armed: false };
+  try {
+    soyal = await soyalPollerService.reconcile({ licensedFeatures: features });
+  } catch (error) {
+    logger.warn("701 TCP-Link 輪詢 reconcile 失敗", {
+      error: error?.message || String(error),
+    });
+  }
 
   logger.info("背景服務 reconcile 完成", {
     reason,
@@ -138,6 +149,7 @@ const reconcileBackgroundServices = async ({
     isapi: isapi.profileKeys || [],
     elevator: elevator.armed ? "on" : "off",
     intercom: intercom.armed ? "on" : "off",
+    soyal: soyal.armed ? "on" : "off",
   });
 
   if (monitoring.startedNow && monitoring.taskNames.length > 0) {
@@ -159,6 +171,7 @@ const reconcileBackgroundServices = async ({
     isapi,
     elevator,
     intercom,
+    soyal,
   };
 };
 
@@ -167,6 +180,7 @@ const stopLicensedBackgroundServices = async () => {
     lightingSchedule.stop(),
     hvacSchedule.stop(),
     backgroundMonitor.stopMonitoring(),
+    soyalPollerService.stop(),
   ]);
   stopEnvironmentAggregationScheduler();
   stopEnergyAggregationScheduler();

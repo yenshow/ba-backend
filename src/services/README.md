@@ -25,7 +25,7 @@
 | `intercom/` | 對講系統：戶別；對講／廣播 SIP 直打室內（`sipInviteService`／`intercomTalkGateway`）；事件系統自記；主機 listen 可選 |
 | `operationalEvents/` | 查寫／文案／hooks／retention |
 | `backup/` | 備份排程；薄報表 `simpleReportFormats`；厚報表 `peopleCountingReportFormat`／`vehicleAccessReportFormat` |
-| `accessControl/` | 門禁 ISAPI 業務、Digest、佈防訂閱／事件寫入 |
+| `accessControl/` | 門禁 ISAPI 業務、Digest、佈防訂閱／事件寫入；`soyal/`＝701ServerSQL TCP-Link 輪詢／狀態（設定見 `/api/soyal-link`） |
 | `isapi/` | 佈防訂閱中心 `isapiSubscribeHub`；長連線骨架 `isapiSubscribeLoop`（reconnect／controller map／multipart）；校時／backfill common。域內 subscribe 只留 profile（設備清單、XML、事件過濾、寫入） |
 | `externalData/` | YSCP／外部 DB handler 與車輛群組彙總 |
 | `externalIntegration/` | 資料庫對接／記錄轉存（`externalSync`、`recordExport`） |

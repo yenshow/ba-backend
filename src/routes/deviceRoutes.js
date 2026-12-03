@@ -6,6 +6,9 @@ const deviceModelService = require("../services/devices/deviceModelService");
 const deviceStreamService = require("../services/devices/deviceStreamService");
 const nvrStreamService = require("../services/devices/nvrStreamService");
 const deviceConnectivityService = require("../services/devices/deviceConnectivityService");
+const {
+  soyalNodesService,
+} = require("../services/accessControl/soyal");
 const config = require("../config");
 const C = require("../utils/apiErrorCodes");
 const { throwApiError } = require("../utils/apiErrors");
@@ -245,6 +248,23 @@ router.get(
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const result = await nvrStreamService.listChannels(id);
+    res.sendSuccess(result);
+  }),
+);
+
+// ========== 701ServerSQL 虛擬站號／門點（不建子設備）==========
+router.get(
+  "/:id/soyal/nodes",
+  disableHttpCache,
+  requireFeature("people_counting"),
+  requireAnyPermission([
+    "system.equipment_management",
+    "system.people_counting",
+  ]),
+  validateIntegers("id"),
+  asyncHandler(async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    const result = await soyalNodesService.listNodes(id);
     res.sendSuccess(result);
   }),
 );

@@ -245,6 +245,17 @@ const license = {
   signSecret: getEnv("LICENSE_SIGN_SECRET", ""),
 };
 
+/**
+ * 地點綁定
+ * LOCATION_ROSTER_DEVICE_EXCLUSIVITY=false 時允許門禁機／701 門點跨地點混用（測試設備不足）
+ */
+const location = {
+  rosterDeviceExclusivity: toBoolean(
+    getEnv("LOCATION_ROSTER_DEVICE_EXCLUSIVITY"),
+    true,
+  ),
+};
+
 /** 1–65535 埠；優先讀 PORT 鍵，否則從舊版 *_BASE_URL 解析（相容） */
 const mediaMtxPort = (portKey, legacyUrlKey, fallback) => {
   const fromPort = getEnv(portKey, "").trim();
@@ -352,6 +363,7 @@ module.exports = {
   yscp,
   externalDatabase,
   license,
+  location,
   mediaMTX,
   ladderSdk,
   operationalEvents,

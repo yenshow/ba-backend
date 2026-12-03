@@ -27,6 +27,13 @@ const DEVICE_MODEL_CATALOG = [
     },
   },
   {
+    name: "701ServerSQL",
+    typeCode: "access_control",
+    categoryCode: "soyal_701",
+    port: 1631,
+    description: "SOYAL 701ServerSQL TCP-Link 主機（虛擬站號／門點，不建子設備）",
+  },
+  {
     name: "YS 9503",
     typeCode: "video_intercom",
     port: 8000,

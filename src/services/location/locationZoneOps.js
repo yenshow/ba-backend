@@ -238,7 +238,10 @@ async function getZoneById(id, systemTypeOrLocationType = null) {
  */
 async function createZone(zoneData, userId, options = {}) {
   const systemTypeScope = options.systemTypeScope || null;
-  const locationMutationOptions = systemTypeScope ? { systemTypeScope } : {};
+  const locationMutationOptions = {
+    ...(systemTypeScope ? { systemTypeScope } : {}),
+    skipAccessControlDeviceExclusivity: true,
+  };
   try {
     const {
       name,
@@ -255,6 +258,14 @@ async function createZone(zoneData, userId, options = {}) {
     const validLocations = getValidLocations(locations);
     const rollCallWrite = emptyRollCallWriteMeta();
     const { zoneId, isMerged } = await db.transaction(async (query) => {
+      await systemOps.assertPayloadAccessControlDeviceExclusivity(
+        query,
+        validLocations,
+      );
+      await systemOps.assertPayloadSoyalEndpointExclusivity(
+        query,
+        validLocations,
+      );
       // 檢查區域名稱是否已存在
       const existingZone = await query(
         "SELECT id FROM active_zones WHERE name = $1",
@@ -389,7 +400,10 @@ async function createZone(zoneData, userId, options = {}) {
  */
 async function updateZone(id, zoneData, userId, options = {}) {
   const systemTypeScope = options.systemTypeScope || null;
-  const locationMutationOptions = systemTypeScope ? { systemTypeScope } : {};
+  const locationMutationOptions = {
+    ...(systemTypeScope ? { systemTypeScope } : {}),
+    skipAccessControlDeviceExclusivity: true,
+  };
   try {
     const { name, buildingId, imageUrl, description, locations, sortOrder } =
       zoneData;
@@ -428,19 +442,84 @@ async function updateZone(id, zoneData, userId, options = {}) {
     if (targetZoneId) {
       const rollCallWrite = emptyRollCallWriteMeta();
       await db.transaction(async (query) => {
-        // 將當前區域的地點移動到目標區域
+        // 無論 payload 是否帶 locations：先把來源區全部地點搬到目標區
+        const sourceLocations = await query(
+          "SELECT id, name FROM active_locations WHERE zone_id = $1",
+          [id],
+        );
+        for (const row of sourceLocations) {
+          const moveName = String(row.name || "").trim();
+          if (moveName) {
+            const nameConflict = await query(
+              `SELECT id FROM active_locations
+               WHERE zone_id = $1 AND name = $2 AND id != $3`,
+              [targetZoneId, moveName, row.id],
+            );
+            if (nameConflict.length > 0) {
+              throwApiError(
+                C.LOCATION_NAME_DUPLICATE,
+                `目標區域已有同名地點「${moveName}」，無法合併`,
+              );
+            }
+          }
+          await query(
+            `UPDATE locations
+             SET zone_id = $1, updated_at = CURRENT_TIMESTAMP
+             WHERE id = $2 AND archived_at IS NULL`,
+            [targetZoneId, row.id],
+          );
+        }
+
+        // payload 有 locations 時：在目標區上更新／建立系統設定
         if (locations !== undefined && locations.length > 0) {
           const validLocations = getValidLocations(locations);
+          await systemOps.assertPayloadAccessControlDeviceExclusivity(
+            query,
+            validLocations,
+          );
+          await systemOps.assertPayloadSoyalEndpointExclusivity(
+            query,
+            validLocations,
+          );
+
+          const targetLocationIds = new Set(
+            (
+              await query("SELECT id FROM active_locations WHERE zone_id = $1", [
+                targetZoneId,
+              ])
+            ).map((row) => String(row.id)),
+          );
 
           for (const location of validLocations) {
-            // 使用 createLocationWithSystems 自動處理合併（如果地點已存在則使用現有地點）
-            const resolvedId = await systemOps.createLocationWithSystems(
-              query,
-              targetZoneId,
+            const decision = resolveZoneLocationMutation(
               location,
-              userId,
-              locationMutationOptions,
+              targetLocationIds,
             );
+            let resolvedId;
+            if (decision.action === "update") {
+              await systemOps.updateLocationWithSystems(
+                query,
+                decision.locationId,
+                location,
+                userId,
+                locationMutationOptions,
+              );
+              resolvedId = decision.locationId;
+            } else if (decision.action === "reject") {
+              throwApiError(
+                C.LOCATION_NOT_FOUND,
+                `地點不存在：${decision.locationIdStr}`,
+              );
+            } else {
+              resolvedId = await systemOps.createLocationWithSystems(
+                query,
+                targetZoneId,
+                location,
+                userId,
+                locationMutationOptions,
+              );
+              targetLocationIds.add(String(resolvedId));
+            }
             await maybeWriteRollCallRulesInTx(
               query,
               systemTypeScope,
@@ -451,10 +530,8 @@ async function updateZone(id, zoneData, userId, options = {}) {
           }
         }
 
-        // 刪除當前區域中沒有系統的地點
+        // 來源區應已清空；保險清理後刪空區
         await deleteLocationsWithoutSystems(query, id);
-
-        // 如果當前區域沒有地點了，刪除它
         await deleteEmptyZoneIfNeeded(query, id);
       });
 
@@ -523,6 +600,14 @@ async function updateZone(id, zoneData, userId, options = {}) {
       // 處理地點更新
       if (locations !== undefined) {
         const validLocations = getValidLocations(locations);
+        await systemOps.assertPayloadAccessControlDeviceExclusivity(
+          query,
+          validLocations,
+        );
+        await systemOps.assertPayloadSoyalEndpointExclusivity(
+          query,
+          validLocations,
+        );
 
         const existingLocations = await query(
           "SELECT id FROM active_locations WHERE zone_id = $1",

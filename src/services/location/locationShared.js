@@ -419,10 +419,14 @@ function formatSystem(system) {
         parseOptionalEventCameraNvrTrackId,
         CAMERA_MODE,
         normalizeDashboardLayout,
+        normalizePeopleCountingDataSource,
       } = require("../peopleCounting/peopleCountingConfig");
       const {
         normalizePeopleCountingStatLabels,
       } = require("../entryExit/statLabels");
+      const {
+        toApiSoyalBindings,
+      } = require("../accessControl/soyal/soyalMappingUtils");
       const cameras = parsePeopleCountingConfigFields(config);
       const isFace = cameras.cameraMode === CAMERA_MODE.FACE_RECOGNITION;
       return {
@@ -439,7 +443,7 @@ function formatSystem(system) {
                 .map((id) => Number(id))
                 .filter((n) => Number.isFinite(n) && n > 0)
             : [],
-          dataSource: config.data_source || "yscp",
+          dataSource: normalizePeopleCountingDataSource(config.data_source),
           entryDeviceIds: Array.isArray(config.entry_device_ids)
             ? config.entry_device_ids
                 .map((id) => Number(id))
@@ -480,6 +484,7 @@ function formatSystem(system) {
             config.exit_event_camera_nvr_track_id,
           ),
           ...(isFace ? { faceSimilarityThreshold: cameras.faceSimilarityThreshold } : {}),
+          ...toApiSoyalBindings(config),
           statLabels: normalizePeopleCountingStatLabels(config.stat_labels),
         },
       };

@@ -45,6 +45,7 @@ const personnelRoutes = require("./routes/personnelRoutes");
 const yscpEventRoutes = require("./routes/yscpEventRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
 const runtimeConfigRoutes = require("./routes/runtimeConfigRoutes");
+const soyalLinkRoutes = require("./routes/soyalLinkRoutes");
 const externalSyncRoutes = require("./routes/externalSyncRoutes");
 const recordExportRoutes = require("./routes/recordExportRoutes");
 const entryExitRoutes = require("./routes/entryExitRoutes");
@@ -211,6 +212,7 @@ app.use("/api/personnel", personnelRoutes); // 人員主檔、門禁權限（僅
 app.use("/api/yscp", yscpEventRoutes);
 app.use("/api/settings", settingsRoutes); // 系統設定 API
 app.use("/api/runtime-config", runtimeConfigRoutes);
+app.use("/api/soyal-link", soyalLinkRoutes);
 app.use("/api/external-sync", externalSyncRoutes);
 app.use("/api/record-export", recordExportRoutes);
 app.use("/api/entry-exit", entryExitRoutes);

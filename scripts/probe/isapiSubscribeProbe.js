@@ -18,10 +18,13 @@
 const {
   createIsapiClient,
 } = require("../../src/services/accessControl/isapiClient");
+const {
+  taipeiDateOnly,
+} = require("../../src/services/accessControl/accessControlHelpers");
 
 // ── 現場參數 ─────────────────────────────────────────────────────
 const SCRIPT_CONFIG = {
-  host: "192.168.2.210",
+  host: "192.168.2.31",
   port: 80,
   username: "admin",
   password: "Aa83124007",
@@ -286,17 +289,18 @@ const dumpGet = async (client, path) => {
 };
 
 const dumpRecentAcsEvents = async (client) => {
-  const now = new Date();
-  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  try {
+  const date = taipeiDateOnly();
+  const limit = 5;
+  const searchID = `probe-${Date.now()}`;
+  const fetchPage = async (searchResultPosition) => {
     const res = await client.request({
       method: "POST",
       path: "/ISAPI/AccessControl/AcsEvent?format=json",
       data: {
         AcsEventCond: {
-          searchID: `probe-${Date.now()}`,
-          searchResultPosition: 0,
-          maxResults: 5,
+          searchID,
+          searchResultPosition,
+          maxResults: limit,
           major: 5,
           minor: 0,
           startTime: `${date}T00:00:00+08:00`,
@@ -306,15 +310,33 @@ const dumpRecentAcsEvents = async (client) => {
     });
     const acs = res.data?.AcsEvent || res.data?.acsEvent || res.data || {};
     const infoList = acs.InfoList || acs.infoList || [];
-    const rows = (Array.isArray(infoList) ? infoList : [infoList])
-      .filter(Boolean)
-      .slice(-5)
+    return {
+      total: ensureInt(acs.totalMatches),
+      events: (Array.isArray(infoList) ? infoList : [infoList]).filter(Boolean),
+    };
+  };
+
+  try {
+    const { total, events } = await fetchPage(0);
+    // 韌體可能按時間正序或倒序回傳。讀取兩端，避免只顯示最早的紀錄。
+    if (total > events.length) {
+      const last = await fetchPage(Math.max(events.length, total - limit));
+      events.push(...last.events);
+    }
+    const rows = events
+      .sort((a, b) => {
+        const timeA = Date.parse(a.time || a.dateTime) || 0;
+        const timeB = Date.parse(b.time || b.dateTime) || 0;
+        return timeB - timeA || (Number(b.serialNo) || 0) - (Number(a.serialNo) || 0);
+      })
+      .slice(0, limit)
       .map((item) => ({
         time: item.time || item.dateTime || "",
         employee: item.employeeNoString || item.employeeNo || "",
         name: item.name || item.personName || "",
         major: item.major ?? item.majorEventType,
         minor: item.minor ?? item.subEventType,
+        mask: item.mask ?? null,
         cardNo: item.cardNo || "",
       }));
     console.log("[ISAPI Probe] AcsEvent 今日最近筆", rows);
@@ -490,9 +512,7 @@ const main = async () => {
   res.data.on("data", (chunk) => {
     stats.recvBytes += chunk.length;
     stats.recvChunks += 1;
-    console.log(
-      `[ISAPI Probe] recv ${chunk.length}B total=${stats.recvBytes}`,
-    );
+    console.log(`[ISAPI Probe] recv ${chunk.length}B total=${stats.recvBytes}`);
   });
 
   try {
@@ -561,8 +581,12 @@ const main = async () => {
 };
 
 main().catch((err) => {
-  console.error("[ISAPI Probe] failed:", err?.message || String(err));
-  if (/HTTP 500/.test(err?.message) && CONFIG.subscribeMode === "list") {
+  const message = err?.message || String(err);
+  console.error("[ISAPI Probe] failed:", message);
+  if (/\bdeployExceedMax\b/i.test(message)) {
+    console.error("[ISAPI Probe] 設備的即時訂閱名額已滿。上方 AcsEvent 歷史摘要仍可用來確認 mask。");
+  }
+  if (/HTTP 500/.test(message) && CONFIG.subscribeMode === "list") {
     console.error(
       '[ISAPI Probe] 提示：list 模式 500 可改 subscribeMode=all；PeopleCounting 用 eventTypes=["PeopleCounting"]、channelId=1。',
     );

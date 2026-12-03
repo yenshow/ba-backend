@@ -29,6 +29,8 @@ const { validateLocationData } = require("./peopleCountingValidation");
 const {
   parsePeopleCountingConfigFields,
   enrichOptionsWithStatsReset,
+  normalizePeopleCountingDataSource,
+  DATA_SOURCE,
 } = require("./peopleCountingConfig");
 const {
   performLocationStatsReset,
@@ -39,18 +41,13 @@ const {
 const db = require("../../database/db");
 
 const PROVIDERS = {
-  yscp: yscpProvider,
-  access_control: accessControlProvider,
-  isapi_camera: isapiCameraProvider,
+  [DATA_SOURCE.YSCP]: yscpProvider,
+  [DATA_SOURCE.ACCESS_CONTROL]: accessControlProvider,
+  [DATA_SOURCE.ISAPI_CAMERA]: isapiCameraProvider,
 };
+/** soyal 尚無事件／統計 provider：回 null，勿回落 yscp */
 const getProvider = (dataSource) =>
-  PROVIDERS[
-    dataSource === "access_control"
-      ? "access_control"
-      : dataSource === "isapi_camera"
-        ? "isapi_camera"
-        : "yscp"
-  ] || yscpProvider;
+  PROVIDERS[normalizePeopleCountingDataSource(dataSource)] || null;
 
 // ========== 統一錯誤處理和驗證工具 ==========
 
@@ -438,11 +435,15 @@ async function getSites() {
     const yscpList = [];
     const accessControlList = [];
     const isapiCameraList = [];
+    const soyalList = [];
     for (const loc of allLocations) {
-      const ds = getPeopleCountingConfig(loc).dataSource || "yscp";
+      const ds = normalizePeopleCountingDataSource(
+        getPeopleCountingConfig(loc).dataSource,
+      );
       if (yscpFeature.shouldSkipYscp(ds)) continue;
-      if (ds === "access_control") accessControlList.push(loc);
-      else if (ds === "isapi_camera") isapiCameraList.push(loc);
+      if (ds === DATA_SOURCE.ACCESS_CONTROL) accessControlList.push(loc);
+      else if (ds === DATA_SOURCE.ISAPI_CAMERA) isapiCameraList.push(loc);
+      else if (ds === DATA_SOURCE.SOYAL) soyalList.push(loc);
       else yscpList.push(loc);
     }
 
@@ -459,7 +460,7 @@ async function getSites() {
         sites.push({
           id: locationId,
           name: location.name,
-          dataSource: "yscp",
+          dataSource: DATA_SOURCE.YSCP,
           entryCount: data.entryCount,
           exitCount: data.exitCount,
           currentCount: data.currentCount ?? 0,
@@ -477,7 +478,7 @@ async function getSites() {
       sites.push({
         id: locationId,
         name: location.name,
-        dataSource: "access_control",
+        dataSource: DATA_SOURCE.ACCESS_CONTROL,
         entryCount: data.entryCount,
         exitCount: data.exitCount,
         currentCount: data.currentCount ?? 0,
@@ -496,12 +497,21 @@ async function getSites() {
       sites.push({
         id: locationId,
         name: location.name,
-        dataSource: "isapi_camera",
+        dataSource: DATA_SOURCE.ISAPI_CAMERA,
         cameraMode: siteConfig.cameraMode,
         entryCount: data.entryCount,
         exitCount: data.exitCount,
         currentCount: data.currentCount ?? 0,
         units: data.units,
+      });
+    }
+    for (const location of soyalList) {
+      sites.push({
+        id: normalizeId(location.id),
+        name: location.name,
+        dataSource: DATA_SOURCE.SOYAL,
+        ...yscpFeature.emptySiteStats(),
+        units: [],
       });
     }
     return { sites };
@@ -520,6 +530,7 @@ async function getSiteStats(siteId) {
         return yscpFeature.emptySiteStats();
       }
       const provider = getProvider(dataSource);
+      if (!provider) return yscpFeature.emptySiteStats();
       const data = await provider.getSiteData(siteId, siteCfg);
       return {
         entryCount: data.entryCount,
@@ -540,6 +551,7 @@ async function getSiteLogs(siteId, options = {}) {
         return { logs: [], total: 0 };
       }
       const provider = getProvider(dataSource);
+      if (!provider) return { logs: [], total: 0 };
       const enriched = enrichOptionsWithStatsReset(siteConfig, options);
       return await provider.getSiteLogs(siteId, siteConfig, enriched);
     },
@@ -695,8 +707,10 @@ async function getUnitPersonnel(unitId, siteId = null) {
       if (yscpFeature.shouldSkipYscp(dataSource)) {
         return yscpFeature.emptyUnitPersonnel();
       }
+      const provider = getProvider(dataSource);
+      if (!provider) return yscpFeature.emptyUnitPersonnel();
 
-      return getProvider(dataSource).getUnitPersonnel(unitId, siteId, cfg);
+      return provider.getUnitPersonnel(unitId, siteId, cfg);
     },
     "取得單位人員列表失敗",
     { unitId, siteId },
@@ -722,7 +736,9 @@ function getPeopleCountingConfig(location) {
     entryDoorIds: ensureArray(peopleCountingSystem?.config?.entryDoorIds),
     exitDoorIds: ensureArray(peopleCountingSystem?.config?.exitDoorIds),
     personGroupIds: ensureArray(peopleCountingSystem?.config?.personGroupIds),
-    dataSource: peopleCountingSystem?.config?.dataSource || "yscp",
+    dataSource: normalizePeopleCountingDataSource(
+      peopleCountingSystem?.config?.dataSource,
+    ),
     entryDeviceIds: ensureArray(peopleCountingSystem?.config?.entryDeviceIds),
     exitDeviceIds: ensureArray(peopleCountingSystem?.config?.exitDeviceIds),
     cameraDeviceIds: resetFields.cameraDeviceIds,
