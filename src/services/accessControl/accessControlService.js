@@ -863,6 +863,12 @@ async function controlRemoteDoor(deviceId, options = {}) {
   }
   const doorNo = normalizeDoorNo(options.doorNo);
   const { device, client } = await getDeviceAndClient(deviceId);
+  const {
+    isDeviceEnableFeatureActive,
+  } = require("../devices/deviceEnabledFilter");
+  if (isDeviceEnableFeatureActive() && device?.enabled === false) {
+    throw createApiError(C.BAD_REQUEST, "設備已停用，無法遠端門控");
+  }
   const oe = options.operationalEvent || {};
   const fromAlertLinkage = Boolean(oe.fromAlertLinkage);
   const deviceName = device?.name || `設備 #${deviceId}`;
