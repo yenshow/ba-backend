@@ -256,6 +256,16 @@ const location = {
   ),
 };
 
+/**
+ * 701 LOG_BYPASS 事件接收（TCP；與 HTTP API 分離）
+ * 固定 0.0.0.0:8033；授權＋有 701 設備時由 licenseRuntime reconcile 啟動（不需 .env）
+ */
+const soyalEvents = {
+  listenerEnabled: true,
+  listenHost: "0.0.0.0",
+  listenPort: 8033,
+};
+
 /** 1–65535 埠；優先讀 PORT 鍵，否則從舊版 *_BASE_URL 解析（相容） */
 const mediaMtxPort = (portKey, legacyUrlKey, fallback) => {
   const fromPort = getEnv(portKey, "").trim();
@@ -364,6 +374,7 @@ module.exports = {
   externalDatabase,
   license,
   location,
+  soyalEvents,
   mediaMTX,
   ladderSdk,
   operationalEvents,

@@ -1229,6 +1229,66 @@ async function initSchema() {
     `);
     schemaLogger.info("isapi_access_events 表已建立", { module: "initSchema" });
 
+    // 701 LOG_BYPASS 刷卡事件（TCP listener 入庫；供 data_source=soyal 進出紀錄）
+    await targetPool.query(`
+      CREATE TABLE IF NOT EXISTS soyal_access_events (
+        id BIGSERIAL PRIMARY KEY,
+        device_id INTEGER REFERENCES devices(id) ON DELETE SET NULL,
+        device_ip VARCHAR(45) NOT NULL,
+        location_id INTEGER REFERENCES locations(id) ON DELETE SET NULL,
+        direction VARCHAR(8),
+        event_time TIMESTAMPTZ NOT NULL,
+        area INTEGER NOT NULL DEFAULT 0,
+        node INTEGER NOT NULL DEFAULT 0,
+        door INTEGER NOT NULL DEFAULT 1,
+        log_code INTEGER,
+        user_address INTEGER,
+        tag_uid VARCHAR(32),
+        person_id INTEGER REFERENCES persons(id) ON DELETE SET NULL,
+        employee_no VARCHAR(64),
+        result VARCHAR(16) NOT NULL DEFAULT 'unknown',
+        dedupe_key VARCHAR(191) NOT NULL,
+        payload JSONB NOT NULL DEFAULT '{}',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_soyal_access_events_dedupe UNIQUE (dedupe_key),
+        CONSTRAINT ck_soyal_access_events_direction
+          CHECK (direction IS NULL OR direction IN ('entry', 'exit')),
+        CONSTRAINT ck_soyal_access_events_result
+          CHECK (result IN ('success', 'failed', 'unknown'))
+      )
+    `);
+    await targetPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_soyal_access_events_event_time
+        ON soyal_access_events(event_time DESC);
+      CREATE INDEX IF NOT EXISTS idx_soyal_access_events_location_time
+        ON soyal_access_events(location_id, event_time DESC);
+      CREATE INDEX IF NOT EXISTS idx_soyal_access_events_device_time
+        ON soyal_access_events(device_id, event_time DESC);
+      CREATE INDEX IF NOT EXISTS idx_soyal_access_events_payload
+        ON soyal_access_events USING GIN (payload);
+    `);
+    schemaLogger.info("soyal_access_events 表已建立", { module: "initSchema" });
+
+    // 701 UserAddress ↔ BA persons（一般卡／事件 enrichment）
+    await targetPool.query(`
+      CREATE TABLE IF NOT EXISTS soyal_person_mappings (
+        id SERIAL PRIMARY KEY,
+        device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        user_address INTEGER NOT NULL,
+        person_id INTEGER NOT NULL REFERENCES persons(id) ON DELETE CASCADE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_soyal_person_mappings_device_addr
+          UNIQUE (device_id, user_address)
+      )
+    `);
+    await createUpdatedAtTrigger(targetPool, "soyal_person_mappings");
+    await targetPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_soyal_person_mappings_person
+        ON soyal_person_mappings(person_id);
+    `);
+    schemaLogger.info("soyal_person_mappings 表已建立", { module: "initSchema" });
+
     // 梯控 SDK 佈防事件（僅寫入允許之 major/minor；供電梯模組查詢最新紀錄）
     await targetPool.query(`
       CREATE TABLE IF NOT EXISTS ladder_sdk_events (

@@ -28,6 +28,7 @@ const lightingSchedule = require("../lighting/lightingScheduleService");
 const hvacSchedule = require("../hvac/hvacScheduleService");
 const {
   soyalPollerService,
+  soyalEventListenerService,
 } = require("../accessControl/soyal");
 
 let elevatorArmed = false;
@@ -137,6 +138,16 @@ const reconcileBackgroundServices = async ({
       error: error?.message || String(error),
     });
   }
+  let soyalEvents = { armed: false };
+  try {
+    soyalEvents = await soyalEventListenerService.reconcile({
+      licensedFeatures: features,
+    });
+  } catch (error) {
+    logger.warn("701 LOG_BYPASS listener reconcile 失敗", {
+      error: error?.message || String(error),
+    });
+  }
 
   logger.info("背景服務 reconcile 完成", {
     reason,
@@ -150,6 +161,7 @@ const reconcileBackgroundServices = async ({
     elevator: elevator.armed ? "on" : "off",
     intercom: intercom.armed ? "on" : "off",
     soyal: soyal.armed ? "on" : "off",
+    soyalEvents: soyalEvents.armed ? "on" : "off",
   });
 
   if (monitoring.startedNow && monitoring.taskNames.length > 0) {
@@ -181,6 +193,7 @@ const stopLicensedBackgroundServices = async () => {
     hvacSchedule.stop(),
     backgroundMonitor.stopMonitoring(),
     soyalPollerService.stop(),
+    soyalEventListenerService.stop(),
   ]);
   stopEnvironmentAggregationScheduler();
   stopEnergyAggregationScheduler();

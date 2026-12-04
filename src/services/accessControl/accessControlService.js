@@ -862,10 +862,29 @@ async function controlRemoteDoor(deviceId, options = {}) {
     );
   }
   const doorNo = normalizeDoorNo(options.doorNo);
-  const { device, client } = await getDeviceAndClient(deviceId);
+  const { isSoyalLinkDevice } = require("../../constants/soyalLinkDevice");
   const {
     isDeviceEnableFeatureActive,
   } = require("../devices/deviceEnabledFilter");
+  // 701 僅需 TCP-Link（l_user），勿走 ISAPI client／password 檢查
+  {
+    const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
+    const { device: rawDevice } = await deviceService.getDeviceById(deviceId);
+    if (rawDevice?.type_code !== "access_control") {
+      throw createApiError(C.ACCESS_CONTROL_NOT_DEVICE, "該設備不是門禁設備");
+    }
+    if (isDeviceEnableFeatureActive() && rawDevice?.enabled === false) {
+      throw createApiError(C.BAD_REQUEST, "設備已停用，無法遠端門控");
+    }
+    if (isSoyalLinkDevice(rawDevice)) {
+      const cfg = materializeDeviceConfig(rawDevice.config || {}) || {};
+      return controlSoyalRemoteDoor(
+        { ...rawDevice, config: cfg },
+        { ...options, cmd, doorNo },
+      );
+    }
+  }
+  const { device, client } = await getDeviceAndClient(deviceId);
   if (isDeviceEnableFeatureActive() && device?.enabled === false) {
     throw createApiError(C.BAD_REQUEST, "設備已停用，無法遠端門控");
   }
@@ -935,6 +954,147 @@ async function controlRemoteDoor(deviceId, options = {}) {
       });
     }
     return { success: true, doorNo, cmd };
+  } catch (err) {
+    recordOe(false, err?.message || String(err));
+    throw err;
+  }
+}
+
+/**
+ * 701 TCP-Link 遠端開門（1004）。暫不支援常開／常閉。
+ */
+async function controlSoyalRemoteDoor(device, options = {}) {
+  const cmd = String(options.cmd || "").trim();
+  if (cmd === "alwaysOpen" || cmd === "alwaysClose") {
+    throw createApiError(
+      C.BAD_REQUEST,
+      "701 暫不支援常開／常閉，請使用開啟或關閉",
+    );
+  }
+  const deviceId = Number(device.id);
+  const {
+    configFromDeviceRow,
+    toLinkOptions,
+  } = require("./soyal/soyalConfigService");
+  const { setControllerOutput } = require("./soyal/tcpLinkClient");
+  const {
+    loadSoyalLocationBindings,
+  } = require("./soyal/soyalLocationResolver");
+  const linkCfg = configFromDeviceRow(device);
+  if (!linkCfg?.host || !linkCfg?.loginUser) {
+    throw createApiError(C.BAD_REQUEST, "701 設備缺少 TCP-Link 主機或登入帳號");
+  }
+
+  const bindings = await loadSoyalLocationBindings();
+  const forDevice = bindings.filter((b) => b.deviceId === deviceId);
+  const preferred =
+    forDevice.find((b) => b.role === "entry") || forDevice[0] || null;
+  const area =
+    options.area != null
+      ? Number(options.area)
+      : preferred?.area != null
+        ? Number(preferred.area)
+        : Number(linkCfg.area) || 0;
+  const node =
+    options.node != null
+      ? Number(options.node)
+      : preferred?.node != null
+        ? Number(preferred.node)
+        : Number(linkCfg.nodeStart) || 1;
+  // Pp：明確指定 > doorNo > 地點綁定 door（1-based → 0-based）
+  const point =
+    options.point != null
+      ? Number(options.point)
+      : options.doorNo != null
+        ? Math.max(0, Number(options.doorNo) - 1)
+        : preferred?.door != null
+          ? Math.max(0, Number(preferred.door) - 1)
+          : 0;
+
+  const oe = options.operationalEvent || {};
+  const fromAlertLinkage = Boolean(oe.fromAlertLinkage);
+  const deviceName = device?.name || `設備 #${deviceId}`;
+  const placeCtx = preferred
+    ? {
+        locationId: preferred.locationId,
+        systemId: preferred.systemId,
+        zoneName: preferred.zoneName,
+        locationName: preferred.locationName,
+        placeLabel: preferred.locationName,
+        deviceRole: preferred.role,
+      }
+    : await loadPlaceContextByAccessDeviceId(deviceId);
+
+  const recordOe = (success, errorMessage = null) => {
+    void operationalEventService.recordEvent({
+      source: fromAlertLinkage ? "alert_linkage" : "people_counting",
+      event_kind: "control_write",
+      location_id: placeCtx.locationId,
+      system_id: placeCtx.systemId,
+      device_id: deviceId,
+      bit_key: `access_door:${cmd}`,
+      new_value: success ? true : null,
+      actor_user_id: oe.actorUserId ?? null,
+      message: summaryAccessDoorControlWrite({
+        deviceName,
+        cmd,
+        success,
+        errorMessage,
+        fromAlertLinkage,
+        placeLabel: placeCtx.placeLabel,
+      }),
+      ref_table: fromAlertLinkage ? "alerts" : "devices",
+      ref_id: fromAlertLinkage
+        ? oe.alertId != null
+          ? Number(oe.alertId)
+          : null
+        : deviceId,
+      payload: {
+        cmd,
+        success,
+        source: "soyal",
+        accessDeviceId: deviceId,
+        area,
+        node,
+        point,
+        doorNo: options.doorNo ?? null,
+        ...(errorMessage
+          ? { errorMessage: String(errorMessage).slice(0, 500) }
+          : {}),
+      },
+    });
+  };
+
+  try {
+    await setControllerOutput(toLinkOptions(linkCfg), {
+      area,
+      node,
+      point,
+      state: cmd === "open",
+      pulse: cmd === "open",
+    });
+    recordOe(true);
+    if (!fromAlertLinkage && cmd === "open" && placeCtx.locationId != null) {
+      const { emitIsapiAccessEvent } = require("../websocket/websocketService");
+      emitIsapiAccessEvent({
+        source: "manual",
+        locationId: placeCtx.locationId,
+        deviceId,
+        deviceRole: placeCtx.deviceRole,
+        zoneName: placeCtx.zoneName,
+        locationName: placeCtx.locationName,
+        eventLabel: "手動開門",
+      });
+    }
+    return {
+      success: true,
+      cmd,
+      source: "soyal",
+      area,
+      node,
+      point,
+      status: "command_acked",
+    };
   } catch (err) {
     recordOe(false, err?.message || String(err));
     throw err;

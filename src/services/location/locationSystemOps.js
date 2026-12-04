@@ -490,6 +490,7 @@ function buildSystemConfig(systemType, config) {
         arming_mode: arming.armingMode,
         entry_delay_sec: arming.entryDelaySec,
         exit_delay_sec: arming.exitDelaySec,
+        access_alert_resolve_sec: arming.accessAlertResolveSec,
       };
     }
 
@@ -914,6 +915,13 @@ async function createSystem(query, locationId, system, options = {}) {
     systemType === "elevator"
   ) {
     shared.refreshSubscribesForSystemType(systemType, locationLogger);
+    if (systemType === "people_counting") {
+      try {
+        require("../accessControl/soyal/soyalLocationResolver").invalidateSoyalLocationCache();
+      } catch {
+        // ignore
+      }
+    }
   } else if (systemType === "security") {
     const {
       ensureSecurityDiAlertRule,
@@ -1064,6 +1072,13 @@ async function updateSystem(query, systemId, system, options = {}) {
     targetSystemType === "elevator"
   ) {
     shared.refreshSubscribesForSystemType(targetSystemType, locationLogger);
+    if (targetSystemType === "people_counting") {
+      try {
+        require("../accessControl/soyal/soyalLocationResolver").invalidateSoyalLocationCache();
+      } catch {
+        // ignore
+      }
+    }
   } else if (targetSystemType === "security" && vaLocationId != null) {
     const {
       ensureSecurityDiAlertRule,

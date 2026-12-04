@@ -21,7 +21,20 @@ function parseSystemConfig(raw) {
   return raw || {};
 }
 
-function isPeopleCountingSyncableConfig(cfg) {
+/** 701 地點：名單／權限可管，但不走 ISAPI 設備推送 */
+function isPeopleCountingSoyalRosterConfig(cfg) {
+  if (String(cfg.data_source || cfg.dataSource || "").trim() !== "soyal") {
+    return false;
+  }
+  const entry = Number(cfg.entry_soyal_device_id ?? cfg.entrySoyalDeviceId);
+  const exit = Number(cfg.exit_soyal_device_id ?? cfg.exitSoyalDeviceId);
+  return (
+    (Number.isFinite(entry) && entry > 0) || (Number.isFinite(exit) && exit > 0)
+  );
+}
+
+/** 可 ISAPI／門禁機推送同步的人流設定（不含 soyal） */
+function isPeopleCountingDevicePushConfig(cfg) {
   const entryIds = Array.isArray(cfg.entry_device_ids) ? cfg.entry_device_ids : [];
   if (entryIds.length > 0) return true;
   if (String(cfg.data_source || "").trim() !== "isapi_camera") return false;
@@ -30,6 +43,13 @@ function isPeopleCountingSyncableConfig(cfg) {
     resolvePeopleCountingCameraDevices,
   } = require("../peopleCounting/peopleCountingConfig");
   return resolvePeopleCountingCameraDevices(cfg).cameraDeviceIds.length > 0;
+}
+
+/** 人流地點可管名單／entitlement（含 701 soyal） */
+function isPeopleCountingSyncableConfig(cfg) {
+  return (
+    isPeopleCountingDevicePushConfig(cfg) || isPeopleCountingSoyalRosterConfig(cfg)
+  );
 }
 
 function isRollCallSyncableConfig(cfg) {
@@ -50,12 +70,17 @@ async function getLocationSystemSyncFlags(locationId) {
     [locationId],
   );
   let peopleCounting = false;
+  let peopleCountingDevicePush = false;
   let rollCall = false;
   let vehiclePlates = false;
   for (const row of rows || []) {
     const cfg = parseSystemConfig(row.system_config);
     if (row.system_type === "people_counting") {
-      if (isPeopleCountingSyncableConfig(cfg)) peopleCounting = true;
+      if (isPeopleCountingSoyalRosterConfig(cfg)) peopleCounting = true;
+      if (isPeopleCountingDevicePushConfig(cfg)) {
+        peopleCounting = true;
+        peopleCountingDevicePush = true;
+      }
     }
     if (row.system_type === "roll_call") {
       if (isRollCallSyncableConfig(cfg)) rollCall = true;
@@ -70,7 +95,7 @@ async function getLocationSystemSyncFlags(locationId) {
       if (entryCam.length > 0 || exitCam.length > 0) vehiclePlates = true;
     }
   }
-  return { peopleCounting, rollCall, vehiclePlates };
+  return { peopleCounting, peopleCountingDevicePush, rollCall, vehiclePlates };
 }
 
 /** 地點名單編輯：僅該地點實際具備的系統所對應之子權限 */
@@ -162,7 +187,7 @@ async function ensureLocationAllowsAccessMembers(locationId) {
   if (!allowed) {
     throwApiError(
       C.PERSONNEL_VALIDATION_FAILED,
-      "此地點不支援名單管理（需設定人流門禁／時段簽到門禁機、人流攝影機或 ISAPI 車輛攝影機）",
+      "此地點不支援名單管理（需設定人流門禁／701／時段簽到門禁機、人流攝影機或 ISAPI 車輛攝影機）",
     );
   }
   return id;
@@ -207,7 +232,8 @@ async function triggerDeviceSyncAfterMemberApply(locationId) {
   const flags = await getLocationSystemSyncFlags(locationId);
   const meta = {};
 
-  if (flags.peopleCounting || flags.rollCall) {
+  // soyal 僅名單＋CSV 匯出，不啟動 ISAPI sync job
+  if (flags.peopleCountingDevicePush || flags.rollCall) {
     const started = await triggerPeopleCountingSyncForLocation(locationId);
     if (started?.jobId) {
       meta.deviceSync = { triggered: true, jobId: started.jobId };
@@ -553,6 +579,8 @@ module.exports = {
   ensureLocationAllowsAccessMembers,
   getLocationSystemSyncFlags,
   isPeopleCountingSyncableConfig,
+  isPeopleCountingDevicePushConfig,
+  isPeopleCountingSoyalRosterConfig,
   isRollCallSyncableConfig,
   resolveMemberEditPermissionCodes,
   resolveDeviceSyncPermissionCodes,

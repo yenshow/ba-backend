@@ -586,7 +586,12 @@ function emitEnvironmentReading(data) {
 function emitIsapiAccessEvent(context) {
   const ctx = context && typeof context === "object" ? context : {};
   const payload = {
-    source: ctx.source === "manual" ? "manual" : "isapi",
+    source:
+      ctx.source === "manual"
+        ? "manual"
+        : ctx.source === "soyal"
+          ? "soyal"
+          : "isapi",
     timestamp: new Date().toISOString(),
   };
   const locationId =

@@ -392,6 +392,7 @@ function formatSystem(system) {
           armingMode: arming.armingMode,
           entryDelaySec: arming.entryDelaySec,
           exitDelaySec: arming.exitDelaySec,
+          accessAlertResolveSec: arming.accessAlertResolveSec,
         },
       };
     }

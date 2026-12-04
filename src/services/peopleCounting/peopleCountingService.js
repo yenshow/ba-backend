@@ -23,6 +23,7 @@ const {
 const yscpProvider = require("./providers/yscpProvider");
 const accessControlProvider = require("./providers/accessControlProvider");
 const isapiCameraProvider = require("./providers/isapiCameraProvider");
+const soyalProvider = require("./providers/soyalProvider");
 const { normalizeLogDisplayColumns } = require("./logDisplayColumns");
 const { ENTRY_EXIT_MAX_RECORDS } = require("../entryExit/resolveTimeOptions");
 const { validateLocationData } = require("./peopleCountingValidation");
@@ -38,14 +39,17 @@ const {
 const {
   emitPeopleCountingStatsReset,
 } = require("../websocket/websocketService");
+const {
+  toApiSoyalBindings,
+} = require("../accessControl/soyal/soyalMappingUtils");
 const db = require("../../database/db");
 
 const PROVIDERS = {
   [DATA_SOURCE.YSCP]: yscpProvider,
   [DATA_SOURCE.ACCESS_CONTROL]: accessControlProvider,
   [DATA_SOURCE.ISAPI_CAMERA]: isapiCameraProvider,
+  [DATA_SOURCE.SOYAL]: soyalProvider,
 };
-/** soyal 尚無事件／統計 provider：回 null，勿回落 yscp */
 const getProvider = (dataSource) =>
   PROVIDERS[normalizePeopleCountingDataSource(dataSource)] || null;
 
@@ -506,12 +510,22 @@ async function getSites() {
       });
     }
     for (const location of soyalList) {
+      const locationId = normalizeId(location.id);
+      const siteConfig = getPeopleCountingConfig(location);
+      let data;
+      try {
+        data = await soyalProvider.getSiteData(locationId, siteConfig);
+      } catch (error) {
+        data = { entryCount: 0, exitCount: 0, currentCount: 0, units: [] };
+      }
       sites.push({
-        id: normalizeId(location.id),
+        id: locationId,
         name: location.name,
         dataSource: DATA_SOURCE.SOYAL,
-        ...yscpFeature.emptySiteStats(),
-        units: [],
+        entryCount: data.entryCount,
+        exitCount: data.exitCount,
+        currentCount: data.currentCount ?? 0,
+        units: data.units,
       });
     }
     return { sites };
@@ -728,30 +742,51 @@ function getPeopleCountingConfig(location) {
   const peopleCountingSystem = ensureArray(location.systems).find(
     (sys) => sys.systemType === "people_counting",
   );
-  const resetFields = parsePeopleCountingConfigFields(
-    peopleCountingSystem?.config || {},
-  );
+  const rawConfig = peopleCountingSystem?.config || {};
+  const resetFields = parsePeopleCountingConfigFields(rawConfig);
+  const soyal = toApiSoyalBindings({
+    entry_soyal_device_id:
+      rawConfig.entrySoyalDeviceId ?? rawConfig.entry_soyal_device_id,
+    exit_soyal_device_id:
+      rawConfig.exitSoyalDeviceId ?? rawConfig.exit_soyal_device_id,
+    entry_soyal_area: rawConfig.entrySoyalArea ?? rawConfig.entry_soyal_area,
+    entry_soyal_node: rawConfig.entrySoyalNode ?? rawConfig.entry_soyal_node,
+    entry_soyal_door: rawConfig.entrySoyalDoor ?? rawConfig.entry_soyal_door,
+    entry_soyal_io_bank:
+      rawConfig.entrySoyalIoBank ?? rawConfig.entry_soyal_io_bank,
+    exit_soyal_area: rawConfig.exitSoyalArea ?? rawConfig.exit_soyal_area,
+    exit_soyal_node: rawConfig.exitSoyalNode ?? rawConfig.exit_soyal_node,
+    exit_soyal_door: rawConfig.exitSoyalDoor ?? rawConfig.exit_soyal_door,
+    exit_soyal_io_bank:
+      rawConfig.exitSoyalIoBank ?? rawConfig.exit_soyal_io_bank,
+  });
   return {
     peopleCountingSystem,
-    entryDoorIds: ensureArray(peopleCountingSystem?.config?.entryDoorIds),
-    exitDoorIds: ensureArray(peopleCountingSystem?.config?.exitDoorIds),
-    personGroupIds: ensureArray(peopleCountingSystem?.config?.personGroupIds),
-    dataSource: normalizePeopleCountingDataSource(
-      peopleCountingSystem?.config?.dataSource,
-    ),
-    entryDeviceIds: ensureArray(peopleCountingSystem?.config?.entryDeviceIds),
-    exitDeviceIds: ensureArray(peopleCountingSystem?.config?.exitDeviceIds),
+    entryDoorIds: ensureArray(rawConfig.entryDoorIds),
+    exitDoorIds: ensureArray(rawConfig.exitDoorIds),
+    personGroupIds: ensureArray(rawConfig.personGroupIds),
+    dataSource: normalizePeopleCountingDataSource(rawConfig.dataSource),
+    entryDeviceIds: ensureArray(rawConfig.entryDeviceIds),
+    exitDeviceIds: ensureArray(rawConfig.exitDeviceIds),
     cameraDeviceIds: resetFields.cameraDeviceIds,
     entryCameraDeviceIds: resetFields.entryCameraDeviceIds,
     exitCameraDeviceIds: resetFields.exitCameraDeviceIds,
     cameraChannelId: 1,
-    preferRegion: peopleCountingSystem?.config?.preferRegion ?? false,
+    preferRegion: rawConfig.preferRegion ?? false,
     cameraMode: resetFields.cameraMode,
-    logDisplayColumns: normalizeLogDisplayColumns(
-      peopleCountingSystem?.config?.logDisplayColumns,
-    ),
+    logDisplayColumns: normalizeLogDisplayColumns(rawConfig.logDisplayColumns),
     statsResetAt: resetFields.statsResetAt,
     faceSimilarityThreshold: resetFields.faceSimilarityThreshold,
+    entrySoyalDeviceId: soyal.entrySoyalDeviceId,
+    exitSoyalDeviceId: soyal.exitSoyalDeviceId,
+    entrySoyalArea: soyal.entrySoyalArea,
+    entrySoyalNode: soyal.entrySoyalNode,
+    entrySoyalDoor: soyal.entrySoyalDoor,
+    entrySoyalIoBank: soyal.entrySoyalIoBank,
+    exitSoyalArea: soyal.exitSoyalArea,
+    exitSoyalNode: soyal.exitSoyalNode,
+    exitSoyalDoor: soyal.exitSoyalDoor,
+    exitSoyalIoBank: soyal.exitSoyalIoBank,
   };
 }
 

@@ -738,6 +738,42 @@ router.put(
   }),
 );
 
+/**
+ * 701 一般卡：由地點名單＋人員卡號產 701ClientSQL 匯入檔（CSV）
+ * GET /api/personnel/locations/:locationId/soyal-card-import
+ */
+router.get(
+  "/locations/:locationId/soyal-card-import",
+  requireAnyPermission([
+    "system.people_counting.sync.edit",
+    "system.people_counting.device_sync",
+  ]),
+  validateIntegers("locationId"),
+  asyncHandler(async (req, res) => {
+    const locationId = parseInt(req.params.locationId, 10);
+    await assertLocationAccessByKind(req, locationId, "members");
+    const {
+      buildEmployeeCardImportForLocation,
+    } = require("../services/accessControl/soyal/soyalCardImportService");
+    const result = await buildEmployeeCardImportForLocation(locationId);
+    if (String(req.query.format || "").toLowerCase() === "csv") {
+      res.setHeader("Content-Type", "text/csv; charset=utf-8");
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="soyal-cards-location-${locationId}.csv"`,
+      );
+      res.status(200).send(result.csv);
+      return;
+    }
+    res.sendSuccess({
+      deviceId: result.deviceId,
+      columns: result.columns,
+      rows: result.rows,
+      csv: result.csv,
+    });
+  }),
+);
+
 // ========== 設備同步（同步執行） ==========
 
 router.post(

@@ -170,6 +170,31 @@ const queryControllerIo = (link, { area, startNode, endNode }) => {
 };
 
 /**
+ * 遠端輸出／開門（c_cmd=1004；對齊 Test-701BA SetControllerOutput）
+ * @param {{ area: number, node: number, point: number, state: boolean, pulse?: boolean }} opts
+ */
+const setControllerOutput = (link, opts = {}) => {
+  const area = Number(opts.area) || 0;
+  const node = Number(opts.node);
+  const point = Number(opts.point);
+  if (!Number.isFinite(node) || node < 1) {
+    return Promise.reject(new Error("701 門控須指定有效站號"));
+  }
+  if (!Number.isFinite(point) || point < 0) {
+    return Promise.reject(new Error("701 門控須指定有效輸出點 Pp"));
+  }
+  const command = {
+    c_cmd: 1004,
+    Area: area,
+    Node: Math.trunc(node),
+    Pp: Math.trunc(point),
+    State: opts.state ? 1 : 0,
+  };
+  if (opts.pulse) command.Value = 1;
+  return invokeLinkJson(link, command, 4);
+};
+
+/**
  * 解析 1001 PollNode／Online 字串（依站號區間排列）。
  * @returns {{ node: number, polled: boolean, online: boolean|null }[]}
  */
@@ -249,6 +274,7 @@ module.exports = {
   queryServerInfo,
   queryControllerStatus,
   queryControllerIo,
+  setControllerOutput,
   parseControllerStatusRows,
   parseControllerIoRows,
   sleep,

@@ -12,6 +12,10 @@ const DOW_SUNDAY = 0;
 const ARMING_MODES = new Set(["immediate", "delay", "twenty_four_hour"]);
 const DEFAULT_ENTRY_DELAY_SEC = 30;
 const DEFAULT_EXIT_DELAY_SEC = 60;
+/** 門禁／讀卡脈衝警報：逾時自動結案（秒）；地點可覆寫 */
+const DEFAULT_ACCESS_ALERT_RESOLVE_SEC = 60;
+const MIN_ACCESS_ALERT_RESOLVE_SEC = 10;
+const MAX_ACCESS_ALERT_RESOLVE_SEC = 600;
 
 /** @param {Date|string|number} [at] */
 function toTaipeiParts(at = new Date()) {
@@ -117,6 +121,12 @@ function normalizeArmingConfig(config) {
       0,
       600,
       DEFAULT_EXIT_DELAY_SEC,
+    ),
+    accessAlertResolveSec: clampInt(
+      c.accessAlertResolveSec ?? c.access_alert_resolve_sec,
+      MIN_ACCESS_ALERT_RESOLVE_SEC,
+      MAX_ACCESS_ALERT_RESOLVE_SEC,
+      DEFAULT_ACCESS_ALERT_RESOLVE_SEC,
     ),
   };
 }
@@ -286,7 +296,7 @@ async function isPermittedNowBySystemId(systemId, at = new Date()) {
 
 /**
  * 讀取保全地點佈防設定（含 systemId／locationId）
- * @returns {Promise<{systemId:number,locationId:number,armingMode:string,entryDelaySec:number,exitDelaySec:number}|null>}
+ * @returns {Promise<{systemId:number,locationId:number,armingMode:string,entryDelaySec:number,exitDelaySec:number,accessAlertResolveSec:number}|null>}
  */
 async function getArmingConfigBySystemId(systemId) {
   const sid = Number(systemId);
@@ -350,4 +360,7 @@ module.exports = {
   isTimeInWindow,
   toTaipeiParts,
   timeToSeconds,
+  DEFAULT_ACCESS_ALERT_RESOLVE_SEC,
+  MIN_ACCESS_ALERT_RESOLVE_SEC,
+  MAX_ACCESS_ALERT_RESOLVE_SEC,
 };

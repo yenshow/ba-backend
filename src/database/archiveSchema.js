@@ -28,6 +28,7 @@ const auditedMappingTables = [
 const preservedEventTables = [
   "alerts", "alert_events", "alert_linkage_executions", "alert_linkage_jobs", "operational_events", "people_counting_logs",
   "isapi_access_events", "isapi_people_counting_events", "isapi_face_contrast_events",
+  "soyal_access_events",
   "ladder_sdk_events", "vehicle_passageway_logs", "energy_readings",
   "environment_readings", "roll_call_sessions", "roll_call_attendance",
   "external_sync_run_logs", "record_export_run_logs",
