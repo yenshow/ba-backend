@@ -59,32 +59,26 @@ function normalizeColumnDelimiter(raw, outputFormat) {
   return s;
 }
 
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function safeDelimitedCell(value, delimiter) {
-  const s = value == null ? "" : String(value);
-  const needsQuote = new RegExp(`["${escapeRegExp(delimiter)}\r\n]`).test(s);
-  if (needsQuote) return `"${s.replaceAll("\"", "\"\"")}"`;
-  return s;
-}
-
-function rowsToDelimited(headers, rows, delimiter, { useBom = false } = {}) {
-  const prefix = useBom ? CSV_BOM : "";
-  let out =
-    prefix + headers.map((h) => safeDelimitedCell(h, delimiter)).join(delimiter) + "\n";
-  for (const r of rows) {
-    out += r.map((v) => safeDelimitedCell(v, delimiter)).join(delimiter) + "\n";
+function buildExportContent(events, fields, adapter, rule) {
+  const delimiter = normalizeColumnDelimiter(rule.column_delimiter, rule.output_format);
+  const delimiterChars = [...delimiter];
+  const escapeCell = (value) => {
+    const cell = String(value ?? "");
+    return /["\r\n]/.test(cell) || delimiterChars.some((char) => cell.includes(char))
+      ? `"${cell.replaceAll('"', '""')}"`
+      : cell;
+  };
+  const headers = fields.map((field) =>
+    escapeCell(field.headerLabel || adapter.getFieldByKey(field.fieldKey)?.label || field.fieldKey),
+  );
+  let content = normalizeOutputFormat(rule.output_format) === "csv" && delimiter === "," ? CSV_BOM : "";
+  content += headers.join(delimiter) + "\n";
+  for (const event of events) {
+    content += fields
+      .map((field) => escapeCell(adapter.mapValue(event, field.fieldKey, field)))
+      .join(delimiter) + "\n";
   }
-  return out;
-}
-
-function buildExportContent(headers, rows, { outputFormat, columnDelimiter }) {
-  const delimiter = normalizeColumnDelimiter(columnDelimiter, outputFormat);
-  const useBom =
-    normalizeOutputFormat(outputFormat) === "csv" && delimiter === ",";
-  return rowsToDelimited(headers, rows, delimiter, { useBom });
+  return content;
 }
 
 function parseFilterJson(raw) {
@@ -459,7 +453,7 @@ async function runRecordExportRule(ruleId) {
       "SELECT group_id FROM record_export_rule_groups WHERE rule_id = ?",
       [ruleId],
     );
-    filter = { groupIds: (groupRows || []).map((r) => r.group_id).filter(Boolean) };
+    filter = { ...filter, groupIds: (groupRows || []).map((r) => r.group_id).filter(Boolean) };
   }
 
   const fieldRows = await db.query(
@@ -489,23 +483,18 @@ async function runRecordExportRule(ruleId) {
   const logId = logRows?.[0]?.id;
 
   try {
-    const events = await adapter.fetchForExport({
-      filter,
-      startTime: start,
-      endTime: end,
-    });
+    const events = await db.transaction(async (query) => {
+      await query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      return adapter.fetchForExport({
+        filter,
+        startTime: start,
+        endTime: end,
+        limit: null,
+        query,
+      });
+    }, null);
 
-    const headers = fieldConfigs.map(
-      (f) => f.headerLabel || adapter.getFieldByKey(f.fieldKey)?.label || f.fieldKey,
-    );
-    const rows = events.map((evt) =>
-      fieldConfigs.map((f) => adapter.mapValue(evt, f.fieldKey, f)),
-    );
-
-    const content = buildExportContent(headers, rows, {
-      outputFormat: rule.output_format,
-      columnDelimiter: rule.column_delimiter,
-    });
+    const content = buildExportContent(events, fieldConfigs, adapter, rule);
     const filename = buildExportFilename(rule, now);
 
     let filePath = "";
@@ -518,9 +507,9 @@ async function runRecordExportRule(ruleId) {
 
     await db.query(
       "UPDATE record_export_run_logs SET finished_at = ?, success = TRUE, row_count = ?, file_paths = ?::TEXT[], error_message = NULL WHERE id = ?",
-      [new Date(), rows.length, [filePath], logId],
+      [new Date(), events.length, [filePath], logId],
     );
-    return { ok: true, rowCount: rows.length, filePath };
+    return { ok: true, rowCount: events.length, filePath };
   } catch (err) {
     await db.query(
       "UPDATE record_export_run_logs SET finished_at = ?, success = FALSE, error_message = ? WHERE id = ?",

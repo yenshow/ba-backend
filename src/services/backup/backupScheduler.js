@@ -1,5 +1,5 @@
 /**
- * 備份排程：雙層保留、按日歸檔（CSV／xlsx）、每日定時觸發
+ * 備份排程：每日定時歸檔 CSV／xlsx
  */
 
 const { createDailyLocalScheduler } = require("../../utils/dailyLocalScheduler");
@@ -75,8 +75,9 @@ async function runBackupJob(label, job) {
 }
 
 async function runBackup() {
-  const { archiveBeforeDate, archiveStartDate } = backupService.getRetentionContext();
-  const onlineDays = getBackupConfig().retention.onlineRetentionDays;
+  const retention = backupService.getRetentionContext();
+  const archive = (options) => backupService.archivePendingDays(options, retention);
+  const { onlineRetentionDays } = retention;
 
   try {
     try {
@@ -88,23 +89,21 @@ async function runBackup() {
       });
     }
 
-    const envResult = await backupService.archiveTableByDay({
+    const envResult = await runBackupJob("環境讀數", () => archive({
       tableName: "environment_readings",
-      rows: await environmentReadingsService.getReadingsForBackup(
-        archiveBeforeDate, archiveStartDate,
-      ),
+      loadRows: environmentReadingsService.getReadingsForBackup,
       dateField: "recorded_at",
       category: "environmentReadings",
       csvTransform: transformEnvironmentReadingsToReportFormat,
-    });
+    }));
 
-    const alertResult = await backupService.archiveTableByDay({
+    const alertResult = await runBackupJob("警報", () => archive({
       tableName: "alerts",
-      rows: await alertService.getResolvedAlertsForBackup(archiveBeforeDate, archiveStartDate),
+      loadRows: alertService.getResolvedAlertsForBackup,
       dateField: "updated_at",
       category: "alerts",
       csvTransform: transformAlertsToReportFormat,
-    });
+    }));
 
     const peopleModuleLabel =
       getModuleDisplayNameByCode("system.people_counting") ?? "門禁管理";
@@ -117,31 +116,29 @@ async function runBackup() {
     if (yscpPeopleFeature.isEnabled()) {
       await runOptionalSync(`${peopleModuleLabel}（YSCP）`, [
         () => peopleCountingSyncService.syncYesterday(),
-        () => peopleCountingSyncService.syncDayAgo(onlineDays + 1),
+        () => peopleCountingSyncService.syncDayAgo(onlineRetentionDays + 1),
       ]);
-      peopleYscpResult = await runBackupJob(`${peopleModuleLabel}（YSCP）`, async () => {
-        const peopleRows =
-          await backupService.getPeopleCountingForBackup(archiveBeforeDate, archiveStartDate);
-        const physicalIds = [
-          ...new Set(peopleRows.map((r) => r.physical_id).filter(Boolean)),
-        ];
-        const [doorNameMap, directionMap] = await Promise.all([
-          peopleCountingSyncService.getDoorNamesByPhysicalIds(physicalIds),
-          peopleCountingSyncService.getPhysicalIdToDirectionMap(),
-        ]);
-
-        return backupService.archiveTableByDay({
+      peopleYscpResult = await runBackupJob(`${peopleModuleLabel}（YSCP）`, () => {
+        let directionMapPromise;
+        return archive({
           tableName: "people_counting_logs",
-          rows: peopleRows,
+          loadRows: backupService.getPeopleCountingForBackup,
           dateField: "swip_card_rev_time",
           category: "peopleCounting",
-          csvTransform: (rows) =>
-            transformPeopleCountingToReportFormat(
+          csvTransform: async (rows) => {
+            const physicalIds = [...new Set(rows.map((row) => row.physical_id).filter(Boolean))];
+            directionMapPromise ??= peopleCountingSyncService.getPhysicalIdToDirectionMap();
+            const [doorNameMap, directionMap] = await Promise.all([
+              peopleCountingSyncService.getDoorNamesByPhysicalIds(physicalIds),
+              directionMapPromise,
+            ]);
+            return transformPeopleCountingToReportFormat(
               rows,
               doorNameMap,
               directionMap,
               peopleReportOpts,
-            ),
+            );
+          },
         });
       });
     }
@@ -150,37 +147,31 @@ async function runBackup() {
 
     const peopleAccessIsapiResult = await runBackupJob(
       `${peopleModuleLabel}門禁（ISAPI）`,
-      async () => {
-        const accessRows =
-          await backupService.getIsapiAccessEventsForBackup(archiveBeforeDate, archiveStartDate);
-        const personByEmployeeNo = await loadPersonsByEmployeeNos(
-          collectAccessEmployeeNos(accessRows),
-        );
-        return backupService.archiveTableByDay({
+      () =>
+        archive({
           tableName: "isapi_access_events",
-          rows: accessRows,
+          loadRows: backupService.getIsapiAccessEventsForBackup,
           dateField: "event_time",
           category: "peopleCounting",
-          csvTransform: (dayRows) =>
-            transformIsapiAccessEventsToReportFormat(dayRows, {
+          csvTransform: async (dayRows) => {
+            const personByEmployeeNo = await loadPersonsByEmployeeNos(collectAccessEmployeeNos(dayRows));
+            return transformIsapiAccessEventsToReportFormat(dayRows, {
               accessByDeviceId: peopleCountingCtx.accessByDeviceId,
               personByEmployeeNo,
               ...peopleReportOpts,
-            }),
+            });
+          },
           attachmentSubdir: "people_counting/attachments",
           attachmentNamePrefix: "access_",
-        });
-      },
+        }),
     );
 
     const peopleCameraIsapiResult = await runBackupJob(
       `${peopleModuleLabel}攝影機（ISAPI）`,
-      async () =>
-        backupService.archiveTableByDay({
+      () =>
+        archive({
           tableName: "isapi_people_counting_events",
-          rows: await backupService.getIsapiPeopleCountingEventsForBackup(
-            archiveBeforeDate, archiveStartDate,
-          ),
+          loadRows: backupService.getIsapiPeopleCountingEventsForBackup,
           dateField: "event_time",
           category: "peopleCounting",
           csvTransform: (dayRows) =>
@@ -193,33 +184,24 @@ async function runBackup() {
 
     const peopleFaceContrastIsapiResult = await runBackupJob(
       `${peopleModuleLabel}人臉比對（ISAPI）`,
-      async () => {
-        const faceRows =
-          await backupService.getIsapiFaceContrastEventsForBackup(
-            archiveBeforeDate, archiveStartDate,
-          );
-        const employeeNos = (faceRows || [])
-          .map((r) =>
-            r.employee_no != null ? String(r.employee_no).trim() : "",
-          )
-          .filter(Boolean);
-        const personByEmployeeNo =
-          await loadPersonsByEmployeeNos(employeeNos);
-        return backupService.archiveTableByDay({
+      () =>
+        archive({
           tableName: "isapi_face_contrast_events",
-          rows: faceRows,
+          loadRows: backupService.getIsapiFaceContrastEventsForBackup,
           dateField: "event_time",
           category: "peopleCounting",
-          csvTransform: (dayRows) =>
-            transformIsapiFaceContrastEventsToReportFormat(dayRows, {
+          csvTransform: async (dayRows) => {
+            const employeeNos = dayRows.map((row) => String(row.employee_no ?? "").trim()).filter(Boolean);
+            const personByEmployeeNo = await loadPersonsByEmployeeNos(employeeNos);
+            return transformIsapiFaceContrastEventsToReportFormat(dayRows, {
               faceByDeviceId: peopleCountingCtx.faceByDeviceId,
               personByEmployeeNo,
               ...peopleReportOpts,
-            }),
+            });
+          },
           attachmentSubdir: "people_counting/attachments",
           attachmentNamePrefix: "face_",
-        });
-      },
+        }),
     );
 
     const vehicleStatLabelsList =
@@ -230,16 +212,13 @@ async function runBackup() {
     if (yscpVehicleFeature.isEnabled()) {
       await runOptionalSync("車輛進出（YSCP）", [
         () => vehicleAccessSyncService.syncYesterday(),
-        () => vehicleAccessSyncService.syncDayAgo(onlineDays + 1),
+        () => vehicleAccessSyncService.syncDayAgo(onlineRetentionDays + 1),
       ]);
 
-      vehicleYscpResult = await runBackupJob("車輛進出（YSCP）", async () =>
-        backupService.archiveTableByDay({
+      vehicleYscpResult = await runBackupJob("車輛進出（YSCP）", () =>
+        archive({
           tableName: "vehicle_passageway_logs",
-          rows: await backupService.getVehiclePassagewayForBackup(
-            archiveBeforeDate,
-            "yscp", archiveStartDate,
-          ),
+          loadRows: (end, start) => backupService.getVehiclePassagewayForBackup(end, "yscp", start),
           dateField: "trigger_time",
           category: "vehicleAccess",
           csvTransform: (dayRows) =>
@@ -248,13 +227,10 @@ async function runBackup() {
       );
     }
 
-    const vehicleIsapiResult = await runBackupJob("車輛進出（ISAPI）", async () =>
-      backupService.archiveTableByDay({
+    const vehicleIsapiResult = await runBackupJob("車輛進出（ISAPI）", () =>
+      archive({
         tableName: "vehicle_passageway_logs_isapi",
-        rows: await backupService.getVehiclePassagewayForBackup(
-          archiveBeforeDate,
-          "isapi_camera", archiveStartDate,
-        ),
+        loadRows: (end, start) => backupService.getVehiclePassagewayForBackup(end, "isapi_camera", start),
         dateField: "trigger_time",
         category: "vehicleAccess",
         csvTransform: (dayRows) =>
@@ -267,12 +243,10 @@ async function runBackup() {
     let ladderResult = { skipped: true };
     if (effectiveFeaturesCache.hasCachedLicensedFeature("elevator")) {
 
-      ladderResult = await runBackupJob("梯控（SDK）", async () =>
-        backupService.archiveTableByDay({
+      ladderResult = await runBackupJob("梯控（SDK）", () =>
+        archive({
           tableName: "ladder_sdk_events",
-          rows: await backupService.getLadderSdkEventsForBackup(
-            archiveBeforeDate, archiveStartDate,
-          ),
+          loadRows: backupService.getLadderSdkEventsForBackup,
           dateField: "event_time",
           category: "elevator",
           csvTransform: transformLadderSdkEventsToReportFormat,
@@ -283,12 +257,10 @@ async function runBackup() {
     let energyResult = { skipped: true };
     if (effectiveFeaturesCache.hasCachedLicensedFeature("energy")) {
 
-      energyResult = await runBackupJob("能源讀數", async () =>
-        backupService.archiveTableByDay({
+      energyResult = await runBackupJob("能源讀數", () =>
+        archive({
           tableName: "energy_readings",
-          rows: await energyReadingsService.getReadingsForBackup(
-            archiveBeforeDate, archiveStartDate,
-          ),
+          loadRows: energyReadingsService.getReadingsForBackup,
           dateField: "recorded_at",
           category: "energyReadings",
           csvTransform: transformEnergyReadingsToReportFormat,
@@ -296,12 +268,10 @@ async function runBackup() {
       );
     }
 
-    const operationalResult = await runBackupJob("營運事件", async () =>
-      backupService.archiveTableByDay({
+    const operationalResult = await runBackupJob("營運事件", () =>
+      archive({
         tableName: "operational_events",
-        rows: await backupService.getOperationalEventsForBackup(
-          archiveBeforeDate, archiveStartDate,
-        ),
+        loadRows: backupService.getOperationalEventsForBackup,
         dateField: "created_at",
         category: "operationalEvents",
         csvTransform: transformOperationalEventsToReportFormat,
@@ -327,7 +297,12 @@ async function runBackup() {
       totalBacked: backed,
       module: "backupScheduler",
     };
-    if (backed === 0) {
+    const failedTables = Object.entries(results)
+      .filter(([, result]) => result?.success === false || result?.error)
+      .map(([tableName]) => tableName);
+    if (failedTables.length > 0) {
+      backupLogger.warn("備份有部分未完成", { ...backupMeta, failedTables });
+    } else if (backed === 0) {
       backupLogger.debug("備份完成（無資料異動）", backupMeta);
     } else {
       backupLogger.info("備份完成", backupMeta);

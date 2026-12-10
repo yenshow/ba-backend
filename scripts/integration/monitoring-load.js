@@ -46,7 +46,7 @@ function installFixtures() {
       await sleep(4);
       return [{ id: ++writes, created_at: params[0] }];
     }
-    if (sql.includes("FROM devices d") && sql.includes("model_config")) {
+    if (sql.includes("FROM active_devices d") && sql.includes("model_config")) {
       return Array.from({ length: 6 }, (_, index) => ({
         id: index + 1, config: device(`di-${index}`),
       }));
@@ -148,7 +148,7 @@ async function run(scenario, load) {
     const direct = Promise.allSettled(Array.from({ length: load.direct }, (_, index) =>
       client.readHoldingRegisters(0, 1, device(`${index % 5 === 0 ? "slow" : "fast"}-direct-${index}`)),
     ));
-    const batches = Promise.all(Array.from({ length: load.batches }, (_, group) =>
+    const batches = Promise.allSettled(Array.from({ length: load.batches }, (_, group) =>
       batch.batchRead(Array.from({ length: load.groups }, (_, index) => ({
         ...device(`${index % 6 === 0 ? "slow" : "fast"}-batch-${group}-${index}`),
         registerType: "holding", address: 0,
@@ -184,18 +184,25 @@ async function run(scenario, load) {
     }
     const [directResult, batchResult] = results.map(({ value }) => value);
     const directFailures = directResult.filter((result) => result.status === "rejected");
-    assert.equal(directFailures.length, Math.ceil(load.direct / 5));
-    assert.ok(directFailures.every((result) => result.reason.code === C.MODBUS_READ_TIMEOUT));
-    const batchFailures = batchResult.flat().filter((result) => !result.ok);
-    assert.equal(batchFailures.length, load.batches * Math.ceil(load.groups / 6));
+    const directTimeouts = directFailures.filter((result) => result.reason.code === C.MODBUS_READ_TIMEOUT).length;
+    const directBusy = directFailures.filter((result) => result.reason.code === C.MODBUS_BUSY).length;
+    assert.equal(directFailures.length, directTimeouts + directBusy);
+    assert.ok(directTimeouts > 0);
+    const batchFailures = batchResult.filter((result) => result.status === "rejected");
+    assert.ok(batchFailures.every((result) => result.reason.code === C.MODBUS_BUSY));
+    const completedBatches = batchResult.filter((result) => result.status === "fulfilled");
+    const batchTimeouts = completedBatches.flatMap(({ value }) => value).filter((result) => !result.ok).length;
+    assert.equal(batchTimeouts, completedBatches.length * Math.ceil(load.groups / 6));
     const latest = (await diagnostics()).modbus;
+    if (scenario === "burst") assert.ok(directBusy > 0);
+    assert.ok(latest.peakQueueSize <= latest.standard.queueLimit + latest.priority.queueLimit);
     assert.equal(latest.activeCount, 0);
     assert.equal(latest.queueSize, 0);
     assert.ok(latest.priority.startedCount > 0);
     const httpTimes = samples.map(({ httpMs }) => httpMs).sort((a, b) => a - b);
     console.log(JSON.stringify({
       scenario, load, elapsedMs: round(performance.now() - started),
-      directTimeouts: directFailures.length, batchTimeouts: batchFailures.length, snapshotTimeouts,
+      directTimeouts, directBusy, batchTimeouts, batchBusy: batchFailures.length, snapshotTimeouts,
       writes, wsEventsReceived: received.size, wsConnections: 2,
       peakQueueSize: latest.peakQueueSize,
       peakStandardOldestWaitMs: Math.max(...samples.map(({ modbus }) => modbus.standard.oldestWaitMs ?? 0)),

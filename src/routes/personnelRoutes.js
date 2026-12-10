@@ -42,7 +42,13 @@ const assertLocationAccessByKind = async (req, locationId, kind) => {
     role: req.user?.role,
     permissions,
   });
+  return permissions;
 };
+
+const soyalSyncOptions = (req, permissions, permission) => ({
+  allowSoyal: req.user?.role === "admin" || permissions.includes(permission),
+  actorUserId: req.user?.id ?? null,
+});
 
 const router = express.Router();
 
@@ -728,18 +734,19 @@ router.put(
   validateIntegers("locationId"),
   asyncHandler(async (req, res) => {
     const locationId = parseInt(req.params.locationId, 10);
-    await assertLocationAccessByKind(req, locationId, "members");
+    const permissions = await assertLocationAccessByKind(req, locationId, "members");
     const memberPersonIds = req.body?.memberPersonIds;
     const result = await personnelService.replaceLocationMembers(
       locationId,
       Array.isArray(memberPersonIds) ? memberPersonIds : [],
+      soyalSyncOptions(req, permissions, "system.people_counting.sync.edit"),
     );
     res.sendSuccess(result);
   }),
 );
 
 /**
- * 701 一般卡：由地點名單＋人員卡號產 701ClientSQL 匯入檔（CSV）
+ * 701 一般卡：產 701ClientSQL 匯入檔（CSV／JSON）
  * GET /api/personnel/locations/:locationId/soyal-card-import
  */
 router.get(
@@ -804,8 +811,10 @@ router.post(
   validateIntegers("locationId"),
   asyncHandler(async (req, res) => {
     const locationId = parseInt(req.params.locationId, 10);
-    await assertLocationAccessByKind(req, locationId, "device_sync");
-    const { jobId } = await personSyncJobService.startSyncLocationJob(locationId);
+    const permissions = await assertLocationAccessByKind(req, locationId, "device_sync");
+    const { jobId } = await personSyncJobService.startSyncLocationJob(
+      locationId, soyalSyncOptions(req, permissions, "system.people_counting.device_sync"),
+    );
     res.sendSuccess({ jobId }, 202);
   }),
 );

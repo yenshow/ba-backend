@@ -3,6 +3,7 @@
  */
 const db = require("../../database/db");
 const modbusBatchService = require("../devices/modbusBatchService");
+const { isModbusBusy } = require("../devices/modbusGlobalLimiter");
 const deviceLoggingConfig = require("../devices/deviceLoggingConfig");
 const energySettingsService = require("../energy/energySettingsService");
 const energyReadingsService = require("../energy/energyReadingsService");
@@ -62,6 +63,7 @@ async function readMeterValues(enabledValues, deviceConfig, meta = {}) {
     try {
       results = await modbusBatchService.batchRead(requests);
     } catch (err) {
+      if (isModbusBusy(err)) throw err;
       logger.warn("讀取暫存器失敗", {
         deviceId: meta.deviceId,
         deviceName: meta.deviceName,
@@ -158,6 +160,7 @@ async function checkEnergyMeters() {
     });
   }
 
+  const deferredDeviceIds = new Set();
   for (const device of devices || []) {
     const logging = await deviceLoggingConfig.getDeviceLoggingConfig(device.id);
     const energyValues = (logging.values || []).filter(
@@ -180,6 +183,10 @@ async function checkEnergyMeters() {
       });
       online = Object.keys(data).length > 0;
     } catch (err) {
+      if (isModbusBusy(err)) {
+        deferredDeviceIds.add(device.id);
+        continue;
+      }
       logger.warn("表計讀取失敗", { deviceId: device.id, error: err.message });
     }
 
@@ -236,20 +243,21 @@ async function checkEnergyMeters() {
     await energyAlertEvaluator.disableAllDeviceEnergyAlerts(removedIds);
   }
 
-  const stationDemand = await computeStationDemand(includeIds, {
-    now: new Date(now),
-    liveSamples,
-  });
-
-  await energyAlertEvaluator.syncContractDemandAlerts({
-    demandKw: stationDemand.demandKw,
-    contractKw: config.contract_capacity_kw,
-    hasSample: stationDemand.hasSample,
-  });
+  if (deferredDeviceIds.size === 0) {
+    const stationDemand = await computeStationDemand(includeIds, {
+      now: new Date(now),
+      liveSamples,
+    });
+    await energyAlertEvaluator.syncContractDemandAlerts({
+      demandKw: stationDemand.demandKw,
+      contractKw: config.contract_capacity_kw,
+      hasSample: stationDemand.hasSample,
+    });
+  }
 
   await energyAlertEvaluator.syncMeterStaleAlerts({
     latestByDeviceId,
-    includeDeviceIds: includeIds,
+    includeDeviceIds: includeIds.filter((id) => !deferredDeviceIds.has(id)),
   });
 }
 

@@ -24,6 +24,7 @@ const auditedMappingTables = [
   "external_sync_field_mappings", "record_export_field_mappings",
   "security_schedule_rule_locations", "lighting_schedule_rule_locations",
   "hvac_schedule_rule_locations",
+  "soyal_person_mappings",
 ];
 const preservedEventTables = [
   "alerts", "alert_events", "alert_linkage_executions", "alert_linkage_jobs", "operational_events", "people_counting_logs",
@@ -36,8 +37,9 @@ const preservedEventTables = [
 
 /** 現行遷移標記（舊名仍接受，避免重跑） */
 const archiveMigration = "data_archive_v1";
-const auditMigration = "management_audit_fields_v9";
+const auditMigration = "management_audit_fields_v10";
 const legacyAuditMigrations = [
+  "management_audit_fields_v9",
   "management_audit_fields_v8",
   "management_audit_fields_v7",
   "management_audit_fields_v6",
@@ -48,6 +50,7 @@ const legacyAuditMigrations = [
 ];
 const identityUniquenessMigration = "active_identity_uniqueness_v1";
 const activeUsersPasswordFlagMigration = "active_users_password_flag_v1";
+const activeExternalSyncCursorMigration = "active_external_sync_cursor_v1";
 
 const parentConditions = {
   locations: "EXISTS (SELECT 1 FROM public.active_zones z WHERE z.id = locations.zone_id)",
@@ -133,6 +136,10 @@ const auditTriggerSql = `
     after_value jsonb;
     target_id text;
   BEGIN
+    IF TG_TABLE_NAME = 'soyal_person_mappings' THEN
+      tracked := tracked || ARRAY['device_id', 'user_address'];
+    END IF;
+
     IF TG_ARGV[0] = 'archive' AND TG_OP = 'UPDATE' THEN
       IF OLD.archived_at IS DISTINCT FROM NEW.archived_at THEN
         event_action := CASE WHEN NEW.archived_at IS NULL THEN 'restore' ELSE 'archive' END;
@@ -405,6 +412,7 @@ async function ensureArchiveSchema(pool) {
         auditMigration,
         identityUniquenessMigration,
         activeUsersPasswordFlagMigration,
+        activeExternalSyncCursorMigration,
         ...legacyAuditMigrations,
       ]],
     );
@@ -436,6 +444,19 @@ async function ensureArchiveSchema(pool) {
         `);
       }
       await markMigration(client, activeUsersPasswordFlagMigration);
+    }
+
+    if (!applied.has(activeExternalSyncCursorMigration)) {
+      await client.query(`
+        ALTER TABLE public.external_sync_configs
+          ADD COLUMN IF NOT EXISTS cursor_source_kind TEXT
+          CHECK (cursor_source_kind IN ('door', 'face'));
+        CREATE OR REPLACE VIEW public.active_external_sync_configs AS
+          SELECT public.external_sync_configs.*
+          FROM public.external_sync_configs WHERE archived_at IS NULL
+          WITH LOCAL CHECK OPTION;
+      `);
+      await markMigration(client, activeExternalSyncCursorMigration);
     }
 
     await client.query("COMMIT");

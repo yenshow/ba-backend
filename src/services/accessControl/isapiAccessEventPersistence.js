@@ -18,6 +18,7 @@ const {
   resolveVerifyMethodKey,
   resolveOperationalAccessResult,
   normalizeMaskKey,
+  resolveAlcoholConcentration,
   extractSubEventType,
   extractAccessEventIdentity,
   shouldQueueAccessEventPicture,
@@ -95,6 +96,7 @@ async function persistIsapiEvent(options) {
       deviceRole: placeCtx.deviceRole,
     });
     const maskKey = normalizeMaskKey(ac.mask);
+    const alcohol = resolveAlcoholConcentration(ac);
     void operationalEventService.recordEvent({
       source: "people_counting",
       event_kind: "access",
@@ -124,6 +126,12 @@ async function persistIsapiEvent(options) {
         verifyMethod: resolveVerifyMethodKey(ac),
         result: resolveOperationalAccessResult(ac),
         ...(maskKey != null ? { mask: maskKey } : {}),
+        ...(alcohol != null
+          ? {
+              alcoholValue: alcohol.value,
+              ...(alcohol.unit != null ? { alcoholUnit: alcohol.unit } : {}),
+            }
+          : {}),
       },
     });
     void require("../security/securityAlertGate")

@@ -9,7 +9,7 @@
  *   node scripts/scanVideoIntercomIndoor.js --hosts 192.168.2.78,192.168.2.79
  *
  * 需先：npm run sdk:build
- * 詳見：docs/40-systems/video-intercom-main-station.md
+ * 詳見：docs/50-validation/video-intercom-main-station.md
  */
 
 /* eslint-disable no-console */

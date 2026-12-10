@@ -59,8 +59,24 @@ describe("soyal TCP-Link parse", () => {
         WG: { Door: "Open", "Door Relay": "Off", Alarming: "Off" },
       },
     ]);
-    assert.equal(io[0].main.door, "Open");
-    assert.equal(io[0].wg.doorRelay, "Off");
+    assert.equal(io[0].main.door, true);
+    assert.equal(io[0].wg.doorRelay, false);
+  });
+
+  it("parses the station and both channels from the live 1003 response format", () => {
+    const [station] = parseControllerIoRows([{
+      Area: 0,
+      Array: [{
+        Node: 1,
+        SubArray: [
+          { SubNode: "Main", Door: "Open, ", "Door Relay": "Off,", Alarming: "Off," },
+          { SubNode: "WG", Door: "Closed, ", "Door Relay": "On,", Alarming: "Off," },
+        ],
+      }],
+    }]);
+    assert.equal(station.node, 1);
+    assert.deepEqual(station.main, { door: true, doorRelay: false, alarming: false });
+    assert.deepEqual(station.wg, { door: false, doorRelay: true, alarming: false });
   });
 });
 

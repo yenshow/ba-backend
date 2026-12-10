@@ -6,7 +6,7 @@ const db = require("../../../database/db");
 const logger = require("../../../utils/logger").createLogger("soyalEventPersist");
 const {
   decodeSoyalEventPacket,
-  classifySoyalResult,
+  classifySoyalEvent,
   buildSoyalDedupeKey,
 } = require("./soyalEventDecode");
 const {
@@ -15,6 +15,7 @@ const {
 } = require("./soyalLocationResolver");
 const websocketService = require("../../websocket/websocketService");
 const operationalEventService = require("../../operationalEvents/operationalEventService");
+const { resolveDoorEventDisplay } = require("../../peopleCounting/accessControlLogLabels");
 
 const resolvePersonByUserAddress = async (query, deviceId, userAddress) => {
   const addr = Number(userAddress);
@@ -38,7 +39,7 @@ const resolvePersonByUserAddress = async (query, deviceId, userAddress) => {
 
 /**
  * @param {{ packet: Buffer, remoteIp: string, deviceId?: number|null }} input
- * @returns {Promise<{ inserted: boolean, id?: number, locationId?: number|null }>}
+ * @returns {Promise<void>}
  */
 const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
   const decoded = decodeSoyalEventPacket(packet);
@@ -66,19 +67,12 @@ const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
       })
     : null;
 
-  const result = classifySoyalResult(decoded);
-  const direction =
-    result === "success" && place?.deviceRole ? place.deviceRole : null;
-
+  const result = classifySoyalEvent(decoded.logCode);
+  const direction = result === "success" ? place?.deviceRole ?? null : null;
+  const { eventLabel } = resolveDoorEventDisplay(result, direction);
   const dedupeKey = buildSoyalDedupeKey({
+    ...decoded,
     deviceId: resolvedDeviceId,
-    area: decoded.area,
-    node: decoded.node,
-    door: decoded.door,
-    eventTime: decoded.eventTime,
-    userAddress: decoded.userAddress,
-    tagUid: decoded.tagUid,
-    logCode: decoded.logCode,
   });
 
   const payload = {
@@ -98,22 +92,7 @@ const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
     verifyMethod: "卡片",
   };
 
-  return db.transaction(async (query) => {
-    await query("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", [
-      `soyal-access:${dedupeKey}`,
-    ]);
-    const existing = await query(
-      `SELECT id FROM soyal_access_events WHERE dedupe_key = ? LIMIT 1`,
-      [dedupeKey],
-    );
-    if (existing?.[0]?.id != null) {
-      return {
-        inserted: false,
-        id: Number(existing[0].id),
-        locationId: place?.locationId ?? null,
-      };
-    }
-
+  const event = await db.transaction(async (query) => {
     const person = await resolvePersonByUserAddress(
       query,
       resolvedDeviceId,
@@ -128,6 +107,7 @@ const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
          area, node, door, log_code, user_address, tag_uid,
          person_id, employee_no, result, dedupe_key, payload
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+       ON CONFLICT (dedupe_key) DO NOTHING
        RETURNING id`,
       [
         resolvedDeviceId,
@@ -139,7 +119,7 @@ const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
         decoded.node,
         decoded.door,
         decoded.logCode,
-        decoded.userAddress || null,
+        decoded.userAddress,
         decoded.tagUid || null,
         person?.personId ?? null,
         person?.employeeNo || null,
@@ -148,73 +128,49 @@ const persistSoyalEventPacket = async ({ packet, remoteIp, deviceId }) => {
         JSON.stringify(payload),
       ],
     );
-    const id = Number(inserted?.[0]?.id);
-    return {
-      inserted: true,
-      id,
-      locationId: place?.locationId ?? null,
-      place,
-      result,
-      direction,
-      deviceId: resolvedDeviceId,
-      payload,
-      person,
-      eventTime: decoded.eventTime,
-    };
-  }).then(async (out) => {
-    if (!out.inserted) return out;
-    try {
-      if (out.locationId != null) {
-        websocketService.emitIsapiAccessEvent({
-          source: "soyal",
-          locationId: out.locationId,
-          deviceId: out.deviceId,
-          deviceRole: out.direction === "entry" || out.direction === "exit"
-            ? out.direction
-            : undefined,
-          zoneName: out.place?.zoneName,
-          locationName: out.place?.locationName,
-          eventLabel:
-            out.result === "failed"
-              ? "失敗"
-              : out.direction === "exit"
-                ? "離開"
-                : out.direction === "entry"
-                  ? "進入"
-                  : "刷卡",
-        });
-      }
-      await operationalEventService.recordEvent({
-        source: "people_counting",
-        event_kind: "access",
-        ref_table: "soyal_access_events",
-        ref_id: out.id,
-        device_id: out.deviceId,
-        message:
-          out.result === "success"
-            ? `701 刷卡（${out.direction || "未對應方向"}）`
-            : "701 刷卡事件",
-        payload: {
-          accessKind: "door",
-          source: "soyal",
-          deviceId: out.deviceId,
-          locationId: out.locationId,
-          direction: out.direction,
-          result: out.result,
-          userAddress: out.payload?.userAddress,
-          tagUid: out.payload?.tagUid,
-          employeeNo: out.person?.employeeNo || null,
-          personName: out.person?.personName || null,
-        },
-      });
-    } catch (error) {
-      logger.warn("701 事件入庫後副作用失敗", {
-        id: out.id,
-        error: error?.message || String(error),
+    return inserted.length === 0 ? null : { id: Number(inserted[0].id), person };
+  });
+  if (!event) return;
+
+  const locationId = place?.locationId ?? null;
+  try {
+    if (locationId != null) {
+      websocketService.emitIsapiAccessEvent({
+        source: "soyal",
+        locationId,
+        deviceId: resolvedDeviceId,
+        deviceRole: direction,
+        zoneName: place.zoneName,
+        locationName: place.locationName,
+        eventLabel,
       });
     }
-    return out;
-  });
+    await operationalEventService.recordEvent({
+      source: "people_counting",
+      event_kind: "access",
+      ref_table: "soyal_access_events",
+      ref_id: event.id,
+      device_id: resolvedDeviceId,
+      message: `701 ${eventLabel}`,
+      payload: {
+        accessKind: "door",
+        source: "soyal",
+        deviceId: resolvedDeviceId,
+        locationId,
+        direction,
+        result,
+        userAddress: decoded.userAddress,
+        tagUid: decoded.tagUid,
+        employeeNo: event.person?.employeeNo || null,
+        personName: event.person?.personName || null,
+      },
+    });
+  } catch (error) {
+    logger.warn("701 事件入庫後通知失敗", {
+      id: event.id,
+      error: error?.message || String(error),
+    });
+  }
 };
 
 module.exports = {

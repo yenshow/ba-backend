@@ -103,6 +103,25 @@ test("HVAC and lighting share DI/DO reads while preserving snapshot values", asy
   });
 });
 
+test("HVAC and lighting defer a saturated Modbus read without reporting a device alert", async (t) => {
+  const modbus = { host: "busy-snapshot-fixture", port: 502, unitId: 1, diAddress: 4 };
+  const zone = {
+    id: 1,
+    locations: [{ id: 2, systems: [{ id: 3, systemType: "hvac", config: { modbus } }] }],
+  };
+  t.mock.method(locationService, "getZones", async () => ({ zones: [zone] }));
+  t.mock.method(db, "query", async () => [{
+    zone_id: 1, location_id: 2, system_id: 3, modbus_config: modbus,
+  }]);
+  const alerts = t.mock.method(alertHelper, "syncLocationSnapshotReadResult", async () => {});
+  const { createApiError } = require("../../src/utils/apiErrors");
+  t.mock.method(modbusBatchService, "batchRead", async () => { throw createApiError("MODBUS_BUSY"); });
+
+  await assert.rejects(hvacStatus.getStatusSnapshot(), { code: "MODBUS_BUSY" });
+  await assert.rejects(lightingStatus.getStatusSnapshot(), { code: "MODBUS_BUSY" });
+  assert.equal(alerts.mock.callCount(), 0);
+});
+
 test("HVAC merges the active alert state after syncing the current read", async (t) => {
   const zone = {
     id: 1,

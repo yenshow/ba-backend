@@ -8,6 +8,7 @@
  */
 
 const locationService = require("../location/locationService");
+const { isModbusBusy } = require("../devices/modbusGlobalLimiter");
 const { pickPrimaryDiDoBitRead } = require("../devices/modbusDiDoConfig");
 const {
   resolveDeviceConfig,
@@ -105,6 +106,7 @@ async function buildItem(zone, location, system) {
       }
     }
   } catch (err) {
+    if (isModbusBusy(err)) throw err;
     readError = err?.message || String(err);
     raw = {};
   }

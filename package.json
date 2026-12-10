@@ -106,6 +106,9 @@
     "ssh2-sftp-client": "^12.1.1"
   },
   "overrides": {
+    "exceljs": {
+      "unzipper": "0.12.5"
+    },
     "engine.io": "6.6.13",
     "socket.io-parser": "4.2.7",
     "brace-expansion@1": "1.1.22",

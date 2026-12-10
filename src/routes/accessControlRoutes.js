@@ -204,7 +204,7 @@ router.post(
 /**
  * 遠端門控（ISAPI RemoteControlDoor）
  * PUT /api/access-control/devices/:deviceId/remote-control-door
- * Body: { cmd: open|close|alwaysOpen|alwaysClose, doorNo? }
+ * Body: { cmd: open|close|alwaysOpen|alwaysClose, doorNo?, soyalEndpoint? }
  */
 router.put(
   "/devices/:deviceId/remote-control-door",
@@ -215,6 +215,7 @@ router.put(
     const result = await accessControlService.controlRemoteDoor(deviceId, {
       cmd: req.body?.cmd,
       doorNo: req.body?.doorNo,
+      soyalEndpoint: req.body?.soyalEndpoint,
       operationalEvent: { actorUserId: req.user?.id ?? null },
     });
     res.sendSuccess(result);

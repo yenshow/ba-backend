@@ -1,5 +1,5 @@
 /**
- * 視訊對講多型號能力矩陣（對照 docs/40-systems/video-intercom-main-station.md）
+ * 視訊對講多型號能力矩陣（對照 docs/50-validation/video-intercom-main-station.md）
  *
  *   npm run probe:video-intercom-matrix
  *   node scripts/probeVideoIntercomModelMatrix.js --out uploads/probes/matrix.json

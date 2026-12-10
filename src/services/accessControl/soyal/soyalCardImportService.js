@@ -1,6 +1,5 @@
 /**
  * 一般卡 → 701ClientSQL 匯入檔（UserAddress,CardId,Name）
- * 主檔：人員 access_control.cards；授權：地點名單；對應：soyal_person_mappings
  */
 
 const db = require("../../../database/db");
@@ -11,33 +10,7 @@ const {
   resolveAccessControlCards,
 } = require("../../../utils/accessControlCardsUtils");
 const { toApiSoyalBindings } = require("./soyalMappingUtils");
-
-const allocateUserAddress = async (query, deviceId, personId) => {
-  const existing = await query(
-    `SELECT user_address FROM soyal_person_mappings
-     WHERE device_id = ? AND person_id = ? LIMIT 1`,
-    [deviceId, personId],
-  );
-  if (existing?.[0]?.user_address != null) {
-    return Number(existing[0].user_address);
-  }
-  const maxRows = await query(
-    `SELECT COALESCE(MAX(user_address), 0)::int AS max_addr
-     FROM soyal_person_mappings WHERE device_id = ?`,
-    [deviceId],
-  );
-  let next = Math.max(1, Number(maxRows?.[0]?.max_addr) + 1);
-  // 避開常見訪客槽高位；一般卡自 1 遞增
-  while (next >= 9000 && next <= 9999) next += 1;
-  await query(
-    `INSERT INTO soyal_person_mappings (device_id, user_address, person_id)
-     VALUES (?, ?, ?)
-     ON CONFLICT (device_id, user_address) DO UPDATE
-       SET person_id = EXCLUDED.person_id, updated_at = CURRENT_TIMESTAMP`,
-    [deviceId, next, personId],
-  );
-  return next;
-};
+const { allocateUserAddress } = require("./soyalPersonMappingService");
 
 /**
  * @param {number} locationId
@@ -101,7 +74,12 @@ const buildEmployeeCardImportForLocation = async (locationId) => {
     (r) => `${r.userAddress},${r.cardId},${r.name.replace(/[\r\n,]/g, " ")}`,
   );
   const csv = `\uFEFF${lines.join("\r\n")}${lines.length ? "\r\n" : ""}`;
-  return { csv, rows, deviceId: Number(deviceId), columns: ["UserAddress", "CardId", "Name"] };
+  return {
+    csv,
+    rows,
+    deviceId: Number(deviceId),
+    columns: ["UserAddress", "CardId", "Name"],
+  };
 };
 
 module.exports = {

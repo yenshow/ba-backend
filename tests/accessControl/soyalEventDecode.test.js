@@ -2,7 +2,7 @@ const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   decodeSoyalEventPacket,
-  classifySoyalResult,
+  classifySoyalEvent,
   buildSoyalDedupeKey,
 } = require("../../src/services/accessControl/soyal/soyalEventDecode");
 
@@ -36,12 +36,41 @@ describe("soyalEventDecode", () => {
     assert.equal(decoded.area, 0);
     assert.equal(decoded.logCode, 11);
     assert.equal(decoded.userAddress, 0x2329);
-    assert.equal(classifySoyalResult(decoded), "success");
+    assert.equal(classifySoyalEvent(decoded.logCode), "success");
     const key = buildSoyalDedupeKey({
       deviceId: 86,
       ...decoded,
     });
     assert.match(key, /^86\|0\|1\|1\|/);
+  });
+
+  it("uses the wire event code even when the identity bytes are nonzero", () => {
+    const packet = Buffer.alloc(100);
+    packet[1] = 0x03;
+    packet[11] = 0xb3;
+    packet[12] = 0xe9;
+    packet[17] = 0x12;
+    packet[18] = 0x34;
+
+    const denied = decodeSoyalEventPacket(packet);
+    assert.equal(denied.logCode, 0x03);
+    assert.equal(denied.userAddress, 0);
+    assert.equal(denied.rawUserAddress, 0xb3e9);
+    assert.equal(denied.tagUid, "0x00001234");
+    assert.match(buildSoyalDedupeKey({ deviceId: 86, ...denied }), /\|46057\|0x00001234\|3$/);
+    assert.equal(classifySoyalEvent(denied.logCode), "failed");
+
+    packet[1] = 0xfe;
+    const unknown = decodeSoyalEventPacket(packet);
+    assert.equal(unknown.logCode, 0xfe);
+    assert.equal(classifySoyalEvent(unknown.logCode), "unknown");
+
+    packet[1] = 0x0b;
+    packet[11] = 0;
+    packet[12] = 0;
+    const unmatched = decodeSoyalEventPacket(packet);
+    assert.equal(unmatched.userAddress, 0);
+    assert.equal(classifySoyalEvent(unmatched.logCode), "success");
   });
 
   it("rejects short packets", () => {

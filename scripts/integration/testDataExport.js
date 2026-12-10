@@ -20,6 +20,7 @@ process.chdir(path.resolve(__dirname, "../.."));
 const config = require("../../src/config");
 const db = require("../../src/database/db");
 const externalSyncService = require("../../src/services/externalIntegration/externalSyncService");
+const { withConfigChange } = require("../../src/services/externalIntegration/externalSyncDelivery");
 const recordExportService = require("../../src/services/externalIntegration/recordExportService");
 const { decryptSecret } = require("../../src/utils/secretCrypto");
 
@@ -213,12 +214,7 @@ const cmdSetup = async (argv) => {
     // 種子寫入 energy_readings（raw）；預設 hourly 會對接 0 列
     ...(eventType === "energy" ? { options: { grain: "raw" } } : {}),
   });
-  await db.query(
-    `UPDATE external_sync_configs
-     SET cursor_ts = NULL, cursor_event_id = NULL
-     WHERE event_type = ?`,
-    [eventType],
-  );
+  await resetExternalCursor(eventType);
   console.log(`✓ [${eventType}] 已寫入對接設定（cursor 已清空）`);
 };
 
@@ -357,6 +353,14 @@ const cmdSeed = async (argv) => {
   return cmdSeedAccess(count);
 };
 
+const resetExternalCursor = (eventType) => withConfigChange(eventType, (query) =>
+  query(
+    `UPDATE external_sync_configs
+     SET cursor_ts = NULL, cursor_event_id = NULL, cursor_source_kind = NULL
+     WHERE event_type = ? AND archived_at IS NULL`,
+    [eventType],
+  ));
+
 const cmdSync = async (argv) => {
   const eventType = resolveEventType(argv);
   const resetCursor = hasFlag(argv, "--reset-cursor");
@@ -364,7 +368,7 @@ const cmdSync = async (argv) => {
 
   const cfgRows = await db.query(
     `SELECT id, host, port, database_name, target_table, cursor_ts, cursor_event_id, password_enc, username
-     FROM external_sync_configs WHERE event_type = ? LIMIT 1`,
+     FROM active_external_sync_configs WHERE event_type = ? LIMIT 1`,
     [eventType],
   );
   const cfg = cfgRows?.[0];
@@ -379,10 +383,7 @@ const cmdSync = async (argv) => {
   );
 
   if (resetCursor) {
-    await db.query(
-      "UPDATE external_sync_configs SET cursor_ts = NULL, cursor_event_id = NULL WHERE id = ?",
-      [cfg.id],
-    );
+    await resetExternalCursor(eventType);
     console.log("✓ 已清空 cursor");
   }
 

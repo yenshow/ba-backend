@@ -4,7 +4,7 @@
  *   npm run test:video-intercom-sip -- --host 192.168.2.78 --to 1001 --password <密碼>
  *   node scripts/testVideoIntercomSipInvite.js --audio assets/intercom/alert-broadcast.pcm
  *
- * 詳見：docs/40-systems/intercom.md（層 2）；探測附錄 video-intercom-main-station.md
+ * 詳見：docs/40-systems/intercom.md（層 2）；探測附錄 docs/50-validation/video-intercom-main-station.md
  */
 
 /* eslint-disable no-console */

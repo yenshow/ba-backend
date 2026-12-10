@@ -1,5 +1,5 @@
 /**
- * 門禁／車輛／人臉比對 ISAPI 事件附圖：歸檔複製至 backups/，冷刪除時清理 uploads 原檔
+ * 門禁／車輛／人臉比對 ISAPI 事件附圖：歸檔複製至 backups/
  */
 const fs = require("fs");
 const path = require("path");
@@ -58,16 +58,6 @@ const copyPicturesForRows = (
     if (backupRel) backupPaths.set(url, backupRel);
   }
   return backupPaths;
-};
-
-const removeUploadPicture = (picturePath) => {
-  const src = resolveUploadFilePath(picturePath);
-  if (!src || !fs.existsSync(src)) return;
-  try {
-    fs.unlinkSync(src);
-  } catch {
-    // 忽略
-  }
 };
 
 module.exports = {

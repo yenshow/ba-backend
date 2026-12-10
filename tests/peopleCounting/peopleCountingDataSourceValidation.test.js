@@ -71,3 +71,69 @@ describe("peopleCounting validateLocationData soyal", () => {
     );
   });
 });
+
+describe("peopleCounting validateLocationData access_control", () => {
+  it("accepts entry-only (exit optional)", () => {
+    assert.doesNotThrow(() =>
+      validateLocationData(
+        {
+          name: "側門",
+          zoneId: 1,
+          dataSource: "access_control",
+          entryDeviceIds: [11],
+          exitDeviceIds: [],
+        },
+        false,
+      ),
+    );
+  });
+
+  it("allows clearing exit devices on update", () => {
+    assert.doesNotThrow(() =>
+      validateLocationData(
+        {
+          name: "側門",
+          zoneId: 1,
+          dataSource: "access_control",
+          entryDeviceIds: [11],
+          exitDeviceIds: [],
+        },
+        true,
+      ),
+    );
+  });
+
+  it("rejects empty entry devices", () => {
+    assert.throws(
+      () =>
+        validateLocationData(
+          {
+            name: "側門",
+            zoneId: 1,
+            dataSource: "access_control",
+            entryDeviceIds: [],
+            exitDeviceIds: [12],
+          },
+          false,
+        ),
+      /門禁入口設備/,
+    );
+  });
+
+  it("rejects overlapping entry/exit devices", () => {
+    assert.throws(
+      () =>
+        validateLocationData(
+          {
+            name: "側門",
+            zoneId: 1,
+            dataSource: "access_control",
+            entryDeviceIds: [11],
+            exitDeviceIds: [11],
+          },
+          false,
+        ),
+      /同一個設備/,
+    );
+  });
+});

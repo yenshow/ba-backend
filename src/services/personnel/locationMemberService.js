@@ -21,7 +21,7 @@ function parseSystemConfig(raw) {
   return raw || {};
 }
 
-/** 701 地點：名單／權限可管，但不走 ISAPI 設備推送 */
+/** 701 地點以 701 卡片協定同步名單。 */
 function isPeopleCountingSoyalRosterConfig(cfg) {
   if (String(cfg.data_source || cfg.dataSource || "").trim() !== "soyal") {
     return false;
@@ -70,17 +70,14 @@ async function getLocationSystemSyncFlags(locationId) {
     [locationId],
   );
   let peopleCounting = false;
-  let peopleCountingDevicePush = false;
+  let soyal = false;
   let rollCall = false;
   let vehiclePlates = false;
   for (const row of rows || []) {
     const cfg = parseSystemConfig(row.system_config);
     if (row.system_type === "people_counting") {
-      if (isPeopleCountingSoyalRosterConfig(cfg)) peopleCounting = true;
-      if (isPeopleCountingDevicePushConfig(cfg)) {
-        peopleCounting = true;
-        peopleCountingDevicePush = true;
-      }
+      if (isPeopleCountingSoyalRosterConfig(cfg)) soyal = true;
+      else if (isPeopleCountingDevicePushConfig(cfg)) peopleCounting = true;
     }
     if (row.system_type === "roll_call") {
       if (isRollCallSyncableConfig(cfg)) rollCall = true;
@@ -95,13 +92,13 @@ async function getLocationSystemSyncFlags(locationId) {
       if (entryCam.length > 0 || exitCam.length > 0) vehiclePlates = true;
     }
   }
-  return { peopleCounting, peopleCountingDevicePush, rollCall, vehiclePlates };
+  return { peopleCounting, soyal, rollCall, vehiclePlates };
 }
 
 /** 地點名單編輯：僅該地點實際具備的系統所對應之子權限 */
 function resolveMemberEditPermissionCodes(flags) {
   const codes = [];
-  if (flags?.peopleCounting) codes.push("system.people_counting.sync.edit");
+  if (flags?.peopleCounting || flags?.soyal) codes.push("system.people_counting.sync.edit");
   if (flags?.rollCall) codes.push("system.roll_call.sync.edit");
   if (flags?.vehiclePlates) codes.push("system.vehicle_access.plate.manage");
   return codes;
@@ -110,7 +107,7 @@ function resolveMemberEditPermissionCodes(flags) {
 /** 門禁設備同步：僅人流／時段簽到地點 */
 function resolveDeviceSyncPermissionCodes(flags) {
   const codes = [];
-  if (flags?.peopleCounting) codes.push("system.people_counting.device_sync");
+  if (flags?.peopleCounting || flags?.soyal) codes.push("system.people_counting.device_sync");
   if (flags?.rollCall) codes.push("system.roll_call.device_sync");
   return codes;
 }
@@ -215,10 +212,10 @@ function triggerVehiclePlateSyncForLocation(locationId) {
   });
 }
 
-async function triggerPeopleCountingSyncForLocation(locationId) {
+async function triggerPeopleCountingSyncForLocation(locationId, options) {
   try {
     const personSyncJobService = require("./personSyncJobService");
-    return await personSyncJobService.startSyncLocationJob(locationId);
+    return await personSyncJobService.startSyncLocationJob(locationId, options);
   } catch (err) {
     logger.error("人流門禁背景同步啟動失敗", {
       locationId,
@@ -228,13 +225,12 @@ async function triggerPeopleCountingSyncForLocation(locationId) {
   }
 }
 
-async function triggerDeviceSyncAfterMemberApply(locationId) {
+async function triggerDeviceSyncAfterMemberApply(locationId, options) {
   const flags = await getLocationSystemSyncFlags(locationId);
   const meta = {};
 
-  // soyal 僅名單＋CSV 匯出，不啟動 ISAPI sync job
-  if (flags.peopleCountingDevicePush || flags.rollCall) {
-    const started = await triggerPeopleCountingSyncForLocation(locationId);
+  if (flags.peopleCounting || flags.rollCall || (flags.soyal && options.allowSoyal)) {
+    const started = await triggerPeopleCountingSyncForLocation(locationId, options);
     if (started?.jobId) {
       meta.deviceSync = { triggered: true, jobId: started.jobId };
     }
@@ -419,7 +415,7 @@ async function patchPersonLocationAccess(personId, { grantLocationIds = [], revo
   };
 }
 
-async function replaceLocationMembers(locationId, memberPersonIds = []) {
+async function replaceLocationMembers(locationId, memberPersonIds = [], options = {}) {
   const id = await ensureLocationAllowsAccessMembers(locationId);
   const previousIds = await getPersonIdsByLocationId(id);
 
@@ -471,7 +467,7 @@ async function replaceLocationMembers(locationId, memberPersonIds = []) {
     }
   }
 
-  const syncMeta = await triggerDeviceSyncAfterMemberApply(id);
+  const syncMeta = await triggerDeviceSyncAfterMemberApply(id, options);
 
   // 時段簽到：門禁縮減後裁掉場次殘留（與排班儲存同一套 applyRosterPartition）
   try {

@@ -63,22 +63,7 @@ async function authenticateToken(token) {
     };
   }
 
-  return { user: { ...decoded, must_change_password: versionCheck.mustChangePassword } };
-}
-
-/** must_change_password 期間僅允許改密／查自己／登出／續期 */
-function isPasswordChangeAllowedPath(req) {
-  if (req.baseUrl.toLowerCase() !== "/api/users") return false;
-  const { method } = req;
-  const path = req.path.replace(/\/$/, "").toLowerCase();
-  if (method === "POST" && (path === "/logout" || path === "/refresh")) {
-    return true;
-  }
-  if (method === "GET" && path === "/me") {
-    return true;
-  }
-  const target = /^\/(\d+)\/password$/.exec(path);
-  return method === "PUT" && target && Number(target[1]) === Number(req.user.id);
+  return { user: decoded };
 }
 
 async function applyAuthentication(req, res, options = {}) {
@@ -97,22 +82,9 @@ async function applyAuthentication(req, res, options = {}) {
   return true;
 }
 
-function enforceMustChangePasswordGate(req, res) {
-  if (!req.user.must_change_password) return true;
-  if (isPasswordChangeAllowedPath(req)) return true;
-  sendAuthFailure(
-    res,
-    403,
-    C.USER_MUST_CHANGE_PASSWORD,
-    "請先變更密碼後再繼續操作",
-  );
-  return false;
-}
-
 async function authenticate(req, res, next) {
   try {
     if (!(await applyAuthentication(req, res))) return;
-    if (!enforceMustChangePasswordGate(req, res)) return;
     await attachEffectivePermissions(req);
     next();
   } catch (error) {
@@ -146,7 +118,6 @@ async function authenticateUploadRead(req, res, next) {
       );
     }
     if (!(await applyAuthentication(req, res, { allowQuery: true }))) return;
-    if (!enforceMustChangePasswordGate(req, res)) return;
     next();
   } catch (error) {
     return sendAuthFailure(res, 401, C.AUTH_FAILED, `認證失敗：${error.message}`);

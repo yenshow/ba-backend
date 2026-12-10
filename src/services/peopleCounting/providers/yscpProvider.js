@@ -16,7 +16,7 @@ const {
   personnelPresenceFields,
 } = require("../helpers/entryExitStats");
 const { resolvePersonPresenceFromEvents } = require("../../entryExit/stats");
-const { yscpEventLabel } = require("../accessControlLogLabels");
+const { getDoorEventLabel } = require("../accessControlLogLabels");
 
 function generatePlaceholders(ids, startIndex = 1) {
   return ids.map((_, i) => `$${startIndex + i}`).join(", ");
@@ -402,7 +402,7 @@ async function getSiteLogs(siteId, config, options = {}) {
           ? String(record.employee_no).trim()
           : null,
       eventType: resolvedType,
-      eventLabel: yscpEventLabel(resolvedType),
+      eventLabel: getDoorEventLabel(resolvedType),
       verifyMethod: null,
       timestamp: record.swip_card_rev_time,
       deviceScreenshotUrl: record.snap_pic_url || "",

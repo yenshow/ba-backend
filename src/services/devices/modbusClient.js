@@ -13,8 +13,6 @@ class ModbusClient extends EventEmitter {
     this.lastConnectedAt = new Map();
     this.clientConnections = new Map();
     this.inflightReads = new Map();
-    /** @type {Map<string, Promise<void>>} host:port:unitId → 尾端 chain */
-    this.endpointQueues = new Map();
   }
 
   getConnectionKey(host, port, unitId) {
@@ -34,16 +32,7 @@ class ModbusClient extends EventEmitter {
       deviceConfig.port,
       deviceConfig.unitId,
     );
-    const prev = this.endpointQueues.get(key) || Promise.resolve();
-    const run = prev.catch(() => {}).then(() => fn());
-    this.endpointQueues.set(
-      key,
-      run.then(
-        () => {},
-        () => {},
-      ),
-    );
-    return run;
+    return modbusGlobalLimiter.run(fn, key);
   }
 
   checkConnection(client, deviceConfig) {
@@ -233,25 +222,23 @@ class ModbusClient extends EventEmitter {
    * @param {(client: import("modbus-serial")) => Promise<any>} args.execute
    */
   runFc({ deviceConfig, operationType, timeoutMsg, timeoutCode, execute }) {
-    return this.runOnEndpoint(deviceConfig, () =>
-      modbusGlobalLimiter.run(async () => {
-        const client = await this.ensureConnection(deviceConfig);
-        this.checkConnection(client, deviceConfig);
-        try {
-          return await this.withTimeout(
-            execute(client),
-            this.timeout,
-            timeoutMsg,
-            timeoutCode,
-          );
-        } catch (error) {
-          if (this.isTimeoutError(error) || error?.code === timeoutCode) {
-            throw createApiError(timeoutCode, timeoutMsg);
-          }
-          this.handleOperationError(error, client, deviceConfig, operationType);
+    return this.runOnEndpoint(deviceConfig, async () => {
+      const client = await this.ensureConnection(deviceConfig);
+      this.checkConnection(client, deviceConfig);
+      try {
+        return await this.withTimeout(
+          execute(client),
+          this.timeout,
+          timeoutMsg,
+          timeoutCode,
+        );
+      } catch (error) {
+        if (this.isTimeoutError(error) || error?.code === timeoutCode) {
+          throw createApiError(timeoutCode, timeoutMsg);
         }
-      }),
-    );
+        this.handleOperationError(error, client, deviceConfig, operationType);
+      }
+    });
   }
 
   async readHoldingRegisters(address, length, deviceConfig) {

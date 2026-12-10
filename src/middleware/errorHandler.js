@@ -106,11 +106,12 @@ async function errorHandler(err, req, res, next) {
   const clientMessage = getClientFacingErrorMessage(req, statusCode, errorMessage);
 
   if (statusCode === 503) {
+    const isModbusBusy = handledErr.code === C.MODBUS_BUSY;
     const isModbusRequest = req.path?.startsWith("/api/modbus");
-    const cooldownKey = isModbusRequest
-      ? getDeviceErrorKey(req, errorMessage)
-      : null;
-    if (!isModbusRequest || !shouldCooldown(lastDevice503LogAt, cooldownKey)) {
+    const cooldownKey = isModbusBusy
+      ? C.MODBUS_BUSY
+      : isModbusRequest ? getDeviceErrorKey(req, errorMessage) : null;
+    if (!cooldownKey || !shouldCooldown(lastDevice503LogAt, cooldownKey)) {
       logger.warn(`[503] ${errorMessage}`, {
         path: req.path,
         method: req.method,
@@ -124,7 +125,7 @@ async function errorHandler(err, req, res, next) {
       });
     }
 
-    await recordDeviceError(req, errorMessage);
+    if (!isModbusBusy) await recordDeviceError(req, errorMessage);
   } else if (statusCode >= 500) {
     logger.error("伺服器錯誤", {
       error: handledErr,

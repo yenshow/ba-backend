@@ -6,6 +6,12 @@ const db = require("../../database/db");
 
 const ACS_EVENT_PATH = "/ISAPI/AccessControl/AcsEvent?format=json";
 const DEFAULT_PAGE_SIZE = 30;
+const ACS_EVENT_INCOMPLETE = "ACS_EVENT_INCOMPLETE";
+
+const incompleteEventSearch = () => Object.assign(
+  new Error("AcsEvent 分頁尚未完成"),
+  { code: ACS_EVENT_INCOMPLETE },
+);
 
 const asList = (value) => {
   if (value == null) return [];
@@ -39,6 +45,10 @@ function toAcsEventPayload(item) {
     cardType: item.cardType ?? null,
     pictureURL: item.pictureURL != null ? String(item.pictureURL) : "",
     mask: item.mask != null ? String(item.mask).trim() : "",
+    ...(item.alcoholDetectionInfo != null &&
+    typeof item.alcoholDetectionInfo === "object"
+      ? { alcoholDetectionInfo: item.alcoholDetectionInfo }
+      : {}),
   };
 }
 
@@ -51,6 +61,7 @@ function toAcsEventPayload(item) {
  *   endSerialNo?: number|null,
  *   pageSize?: number,
  *   maxPages?: number,
+ *   requireComplete?: boolean,
  *   onPictureUnsupported?: () => void
  * }} options
  */
@@ -67,6 +78,7 @@ async function fetchAcsEvents(client, options) {
   const endSerialNo = parseSerialNo(options?.endSerialNo);
   const pageSize = Math.max(1, Number(options?.pageSize) || DEFAULT_PAGE_SIZE);
   const maxPages = Math.max(1, Number(options?.maxPages) || 10);
+  const requireComplete = options?.requireComplete === true;
   const searchID = `ba-acs-${Date.now()}`;
   const events = [];
   let position = 0;
@@ -107,24 +119,31 @@ async function fetchAcsEvents(client, options) {
     }
     const body = res.data || {};
     const acs = body.AcsEvent || body.acsEvent || body;
-    const infoList = asList(acs.InfoList || acs.infoList);
+    const rawList = acs.InfoList ?? acs.infoList;
+    const infoList = asList(rawList);
     events.push(...infoList);
     const status = String(
       acs.responseStatusStrg || acs.responseStatusString || "",
-    ).toUpperCase();
-    const matched = Number(acs.numOfMatches) || infoList.length;
+    ).trim().toUpperCase();
     if (
-      infoList.length === 0 ||
       status === "OK" ||
       status === "NO MATCH" ||
       status === "NO MATCHES"
     ) {
-      break;
+      return events;
     }
-    const next = position + (matched > 0 ? matched : infoList.length);
-    if (next <= position) break;
-    position = next;
+    if (infoList.length === 0) {
+      const emptyResult = Array.isArray(rawList) ||
+        (acs.totalMatches != null && Number(acs.totalMatches) === 0);
+      if (requireComplete && (status === "MORE" || !emptyResult)) throw incompleteEventSearch();
+      return events;
+    }
+    const matched = Number(acs.numOfMatches);
+    position += !requireComplete && Number.isFinite(matched) && matched > 0
+      ? matched
+      : infoList.length;
   }
+  if (requireComplete) throw incompleteEventSearch();
   return events;
 }
 
@@ -180,6 +199,7 @@ async function getMaxStoredSerialNo(deviceId) {
 
 module.exports = {
   ACS_EVENT_PATH,
+  ACS_EVENT_INCOMPLETE,
   parseSerialNo,
   toAcsEventPayload,
   fetchAcsEvents,

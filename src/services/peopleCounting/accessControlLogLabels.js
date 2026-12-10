@@ -49,7 +49,7 @@ function resolveAccessControlEvent(sub, opts = {}) {
     return { eventType: "failed", eventLabel: EVENT_LABEL_BY_SUB[sub] };
   }
   if (sub != null && FAIL_SUBS.has(sub)) {
-    return { eventType: "failed", eventLabel: "失敗" };
+    return resolveDoorEventDisplay("failed");
   }
 
   const deviceId =
@@ -58,14 +58,14 @@ function resolveAccessControlEvent(sub, opts = {}) {
       : null;
   if (deviceId != null && deviceId > 0) {
     if (opts.entryDeviceIds instanceof Set && opts.entryDeviceIds.has(deviceId)) {
-      return { eventType: "entry", eventLabel: "進入" };
+      return resolveDoorEventDisplay("success", "entry");
     }
     if (opts.exitDeviceIds instanceof Set && opts.exitDeviceIds.has(deviceId)) {
-      return { eventType: "exit", eventLabel: "離開" };
+      return resolveDoorEventDisplay("success", "exit");
     }
   }
   // 無可靠歸屬時預設進場（與 transition 首筆 exit 忽略搭配）
-  return { eventType: "entry", eventLabel: "進入" };
+  return resolveDoorEventDisplay("success", "entry");
 }
 
 function resolveVerifyMethodKey(payload) {
@@ -104,6 +104,42 @@ function resolveMaskLabel(payload) {
   if (!payload || typeof payload !== "object") return null;
   const key = normalizeMaskKey(payload.mask);
   return key ? MASK_LABEL[key] : null;
+}
+
+/** 能力集／事件假設：mg/100ml｜mg/L（實機訂閱鍵名待驗證） */
+const ALCOHOL_UNIT_TYPES = new Set(["mg/100ml", "mg/L"]);
+
+/**
+ * ISAPI AccessControllerEvent.alcoholDetectionInfo.concentrationInfo
+ * @param {object|null|undefined} payload
+ * @returns {{ value: number, unit: string|null }|null}
+ */
+function resolveAlcoholConcentration(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const info = payload.alcoholDetectionInfo;
+  if (!info || typeof info !== "object") return null;
+  const conc = info.concentrationInfo;
+  if (!conc || typeof conc !== "object") return null;
+  if (conc.concentrationValue == null || conc.concentrationValue === "") return null;
+  const n = Number(conc.concentrationValue);
+  if (!Number.isFinite(n)) return null;
+  const value = Math.min(440, Math.max(0, n));
+  const unitRaw =
+    conc.concentrationUnitType != null
+      ? String(conc.concentrationUnitType).trim()
+      : "";
+  const unit = ALCOHOL_UNIT_TYPES.has(unitRaw) ? unitRaw : null;
+  return { value, unit };
+}
+
+/**
+ * @param {{ value: number, unit: string|null }|null|undefined} conc
+ * @returns {string}
+ */
+function formatAlcoholConcentrationDisplay(conc) {
+  if (!conc || conc.value == null || !Number.isFinite(Number(conc.value))) return "";
+  const v = Number(conc.value);
+  return conc.unit ? `${v} ${conc.unit}` : String(v);
 }
 
 function trimOrNull(v) {
@@ -147,10 +183,20 @@ function resolveAccessStrangerDisplay({ sub, eventLabel, personName, employeeId 
   };
 }
 
-function yscpEventLabel(eventType) {
+function getDoorEventLabel(eventType) {
   if (eventType === "entry") return "進入";
   if (eventType === "exit") return "離開";
   return "失敗";
+}
+
+function resolveDoorEventDisplay(result, direction) {
+  if (result === "success" && (direction === "entry" || direction === "exit")) {
+    return { eventType: direction, eventLabel: getDoorEventLabel(direction) };
+  }
+  const eventLabel = result === "unknown" ? "未知事件"
+    : result === "success" ? "刷卡"
+    : getDoorEventLabel("failed");
+  return { eventType: "failed", eventLabel };
 }
 
 /** 營運事件摘要用語意（subEventType + 進／出場設備角色） */
@@ -190,10 +236,9 @@ function resolveFaceContrastOperationalAction({ matched, direction } = {}) {
 function resolveAccessEventPopupLabel(payload, { deviceRole } = {}) {
   const sub = extractSubEventType(payload);
   if (sub != null && (FAIL_SUBS.has(sub) || sub === 2078 || sub === 2079)) {
-    return "失敗";
+    return getDoorEventLabel("failed");
   }
-  if (deviceRole === "exit") return "離開";
-  return "進入";
+  return getDoorEventLabel(deviceRole === "exit" ? "exit" : "entry");
 }
 
 /** 人臉驗證事件才帶抓拍（佔附圖單槽／顯示縮圖） */
@@ -218,12 +263,15 @@ module.exports = {
   resolveVerifyMethodLabel,
   normalizeMaskKey,
   resolveMaskLabel,
+  resolveAlcoholConcentration,
+  formatAlcoholConcentrationDisplay,
   resolveOperationalAccessResult,
   resolveOperationalAccessSemantics,
   resolveFaceContrastOperationalAction,
   resolveAccessEventPopupLabel,
   shouldQueueAccessEventPicture,
   shouldDisplayAccessEventPicture,
-  yscpEventLabel,
+  getDoorEventLabel,
+  resolveDoorEventDisplay,
   FAIL_SUBS,
 };

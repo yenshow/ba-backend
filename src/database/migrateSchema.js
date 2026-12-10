@@ -1,5 +1,7 @@
 const { applySchemaPatches } = require("./schemaPatches");
 const { ensureArchiveSchema } = require("./archiveSchema");
+const { ensureSoyalSchema, ensureIsapiAccessCatchupSchema } = require("./initSchema");
+const repairSoyalEventResults = require("./repairSoyalEventResults");
 const {
   syncDeviceModelCatalog,
   repairDeviceModelCatalogConfig,
@@ -9,8 +11,11 @@ const logger = require("../utils/logger");
 
 async function migrateSchema(pool) {
   await applySchemaPatches(pool);
+  await ensureSoyalSchema(pool);
+  await ensureIsapiAccessCatchupSchema(pool);
   // archived_at 等封存欄位須先就緒，再同步／修補 device_models catalog
   await ensureArchiveSchema(pool);
+  await repairSoyalEventResults(pool);
   const deviceModelSync = await syncDeviceModelCatalog(pool);
   const deviceModelRepair = await repairDeviceModelCatalogConfig(pool);
   logger.info("device_models catalog 已同步（migrateSchema）", {

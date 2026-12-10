@@ -9,6 +9,11 @@ const { getAdapter, requireEventType, listEventTypes } = require("./eventTypeReg
 const { normalizeOptionsGrain } = require("./eventAdapters");
 const replaceFieldMappings = require("./replaceFieldMappings");
 const {
+  getPendingDelivery, withDeliveryLock, withConfigChange, completeDelivery,
+} = require("./externalSyncDelivery");
+const syncLogger = require("../../utils/logger").createLogger("externalSync");
+const EXTERNAL_QUERY_TIMEOUT_MS = 20_000;
+const {
   PUSH_MODE_FIXED,
   PUSH_MODE_REALTIME,
   MIN_PUSH_INTERVAL_SECONDS,
@@ -144,6 +149,9 @@ function validateMappings(adapter, mappings) {
 }
 
 async function connectExternalDb({ dbType, host, port, database, username, password }) {
+  const onConnectionError = (error) => {
+    syncLogger.warn("外庫連線中斷", { dbType, code: error.code });
+  };
   if (dbType === "postgres") {
     const client = new PgClient({
       host,
@@ -152,7 +160,9 @@ async function connectExternalDb({ dbType, host, port, database, username, passw
       user: username,
       password,
       connectionTimeoutMillis: 10000,
+      query_timeout: EXTERNAL_QUERY_TIMEOUT_MS,
     });
+    client.on("error", onConnectionError);
     await client.connect();
     return { type: "postgres", client };
   }
@@ -165,6 +175,7 @@ async function connectExternalDb({ dbType, host, port, database, username, passw
       password,
       connectTimeout: 10000,
     });
+    conn.on("error", onConnectionError);
     return { type: "mysql", client: conn };
   }
   if (dbType === "sqlserver") {
@@ -176,8 +187,9 @@ async function connectExternalDb({ dbType, host, port, database, username, passw
       database,
       options: { encrypt: false, trustServerCertificate: true },
       connectionTimeout: 10000,
-      requestTimeout: 20000,
+      requestTimeout: EXTERNAL_QUERY_TIMEOUT_MS,
     });
+    pool.on("error", onConnectionError);
     await pool.connect();
     return { type: "sqlserver", client: pool };
   }
@@ -187,7 +199,7 @@ async function connectExternalDb({ dbType, host, port, database, username, passw
 async function closeExternalDb(conn) {
   if (!conn) return;
   if (conn.type === "postgres") await conn.client.end().catch(() => {});
-  else if (conn.type === "mysql") await conn.client.end().catch(() => {});
+  else if (conn.type === "mysql") conn.client.destroy();
   else if (conn.type === "sqlserver") await conn.client.close().catch(() => {});
 }
 
@@ -226,7 +238,9 @@ async function insertRows(conn, tableName, columns, rows) {
   const stmt = buildInsertStatement(conn.type, tableName, columns, rows.length);
   const flat = rows.flat();
   if (conn.type === "postgres") await conn.client.query(stmt.sql, flat);
-  else if (conn.type === "mysql") await conn.client.query(stmt.sql, flat);
+  else if (conn.type === "mysql") {
+    await conn.client.query({ sql: stmt.sql, timeout: EXTERNAL_QUERY_TIMEOUT_MS }, flat);
+  }
   else {
     const request = conn.client.request();
     flat.forEach((v, i) => request.input(`p${i + 1}`, v));
@@ -238,7 +252,9 @@ async function testExternalDbConnection(opts) {
   const conn = await connectExternalDb(opts);
   try {
     if (conn.type === "postgres") await conn.client.query("SELECT 1");
-    else if (conn.type === "mysql") await conn.client.query("SELECT 1");
+    else if (conn.type === "mysql") {
+      await conn.client.query({ sql: "SELECT 1", timeout: EXTERNAL_QUERY_TIMEOUT_MS });
+    }
     else await conn.client.request().query("SELECT 1");
   } finally {
     await closeExternalDb(conn);
@@ -331,26 +347,24 @@ async function upsertConfig(payload) {
   const targetTable = requireNonEmpty(payload.targetTable, "第三方資料庫表格名稱");
   validateMappings(adapter, payload.mappings);
 
-  let optionsJson = normalizeOptionsGrain(
+  const optionsJson = normalizeOptionsGrain(
     adapter,
     parseOptionsJson(payload.options),
   );
 
-  const existingRows = await db.query(
-    "SELECT password_enc FROM active_external_sync_configs WHERE event_type = ? LIMIT 1",
-    [eventType],
-  );
-  const passwordRaw = String(payload.password ?? "").trim();
-  let passwordEnc;
-  if (passwordRaw) {
-    passwordEnc = encryptSecret(passwordRaw);
-  } else if (existingRows?.[0]?.password_enc) {
-    passwordEnc = existingRows[0].password_enc;
-  } else {
-    throwApiError(C.VALIDATION_CUSTOM, "密碼為必填", { statusCode: 400 });
-  }
-
-  return db.transaction(async (q) => {
+  return withConfigChange(eventType, async (q) => {
+    const passwordRaw = String(payload.password ?? "").trim();
+    let passwordEnc;
+    if (passwordRaw) {
+      passwordEnc = encryptSecret(passwordRaw);
+    } else {
+      const [existing] = await q(
+        "SELECT password_enc FROM active_external_sync_configs WHERE event_type = ?",
+        [eventType],
+      );
+      passwordEnc = existing?.password_enc;
+      if (!passwordEnc) throwApiError(C.VALIDATION_CUSTOM, "密碼為必填", { statusCode: 400 });
+    }
     const upsertRows = await q(
       `
         INSERT INTO external_sync_configs
@@ -402,17 +416,16 @@ async function upsertConfig(payload) {
   });
 }
 
-async function loadConfigWithMappings(eventType) {
-  const type = requireEventType(eventType);
-  const cfgRows = await db.query(
+async function loadConfigWithMappings(eventType, query) {
+  const { rows: cfgRows } = await query(
     `SELECT *, cursor_ts::text AS cursor_ts_text
-     FROM active_external_sync_configs WHERE event_type = ? LIMIT 1`,
-    [type],
+     FROM active_external_sync_configs WHERE event_type = $1 LIMIT 1`,
+    [eventType],
   );
   const cfg = cfgRows?.[0] ?? null;
   if (!cfg) return null;
-  const mapRows = await db.query(
-    "SELECT field_key, target_column, format FROM external_sync_field_mappings WHERE config_id = ? ORDER BY sort_order ASC, id ASC",
+  const { rows: mapRows } = await query(
+    "SELECT field_key, target_column, format FROM external_sync_field_mappings WHERE config_id = $1 ORDER BY sort_order ASC, id ASC",
     [cfg.id],
   );
   const mappings = (mapRows || []).map((r) => ({
@@ -420,20 +433,36 @@ async function loadConfigWithMappings(eventType) {
     targetColumn: r.target_column,
     format: r.format ?? "",
   }));
-  return { cfg, mappings, adapter: getAdapter(type) };
+  return { cfg, mappings, adapter: getAdapter(eventType) };
 }
 
-async function runExternalSyncOnce(eventType = "access_control") {
-  const loaded = await loadConfigWithMappings(eventType);
+function runExternalSyncOnce(eventType = "access_control") {
+  const type = requireEventType(eventType);
+  return withDeliveryLock(type, (query) => runDelivery(type, query), () => ({
+    skipped: true, eventType: type,
+  }));
+}
+
+const reportedPendingRuns = new Map();
+
+async function runDelivery(eventType, query) {
+  const pending = await getPendingDelivery(eventType, query);
+  if (pending) {
+    if (reportedPendingRuns.get(eventType) !== pending.id) {
+      syncLogger.warn("外庫對接批次待確認，已暫停對接", { eventType, runId: pending.id });
+      reportedPendingRuns.set(eventType, pending.id);
+    }
+    return { blocked: true, eventType, runId: pending.id };
+  }
+  reportedPendingRuns.delete(eventType);
+  const loaded = await loadConfigWithMappings(eventType, query);
   if (!loaded) return { skipped: true, eventType };
   const { cfg, mappings, adapter } = loaded;
 
-  const password = decryptSecret(cfg.password_enc);
-  const logRows = await db.query(
-    "INSERT INTO external_sync_run_logs (config_id, success, row_count) VALUES (?, FALSE, 0) RETURNING id",
+  const { rows: [{ id: logId }] } = await query(
+    "INSERT INTO external_sync_run_logs (config_id, success, row_count) VALUES ($1, FALSE, 0) RETURNING id",
     [cfg.id],
   );
-  const logId = logRows?.[0]?.id ?? null;
 
   let conn = null;
   try {
@@ -444,6 +473,7 @@ async function runExternalSyncOnce(eventType = "access_control") {
     } = await adapter.fetchForSync({
       cursorTsText: cfg.cursor_ts_text,
       cursorEventId: cfg.cursor_event_id,
+      cursorSourceKind: cfg.cursor_source_kind,
       limit: 5000,
       options,
     });
@@ -457,48 +487,51 @@ async function runExternalSyncOnce(eventType = "access_control") {
       mappings.map((m) => adapter.mapValue(evt, m.fieldKey, m)),
     );
 
-    conn = await connectExternalDb({
-      dbType: cfg.db_type,
-      host: cfg.host,
-      port: cfg.port,
-      database: cfg.database_name,
-      username: cfg.username,
-      password,
-    });
-    await insertRows(conn, cfg.target_table, columns, dataRows);
-
-    // 優先用 adapter 指定游標（考勤彙整可能扣住不完整日）；否則用本批最後一筆
-    const cursorSource =
-      adapterCursorEvent ||
-      (events.length > 0 ? events[events.length - 1] : rawEvents[rawEvents.length - 1]);
+    // 考勤彙整可能保留末日，下次從 adapter 指定的位置續讀。
+    const cursorSource = adapterCursorEvent ?? rawEvents.at(-1);
+    let cursor = null;
     if (cursorSource?.timestamp != null && cursorSource?.id != null) {
-      const cursorId = Number(cursorSource.id);
-      await db.query(
-        `UPDATE external_sync_configs
-         SET cursor_ts = ?::timestamptz,
-             cursor_event_id = ?
-         WHERE id = ?`,
-        [
-          new Date(cursorSource.timestamp).toISOString(),
-          Number.isFinite(cursorId) ? cursorId : null,
-          cfg.id,
-        ],
-      );
+      const cursorId = String(cursorSource.id);
+      cursor = {
+        timestamp: cursorSource.timestamp,
+        id: /^[1-9]\d*$/.test(cursorId) ? cursorId : null,
+        sourceKind: cursorSource.sourceKind ?? null,
+      };
     }
-
-    if (logId) {
-      await db.query(
-        "UPDATE external_sync_run_logs SET finished_at = CURRENT_TIMESTAMP, success = TRUE, row_count = ?, error_message = NULL WHERE id = ?",
-        [dataRows.length, logId],
+    if (dataRows.length) {
+      if (!cursor) throw new Error("外庫對接批次缺少游標");
+      const target = {
+        dbType: cfg.db_type,
+        host: cfg.host,
+        port: cfg.port,
+        database: cfg.database_name,
+      };
+      conn = await connectExternalDb({
+        ...target, username: cfg.username, password: decryptSecret(cfg.password_enc),
+      });
+      await query(
+        "UPDATE external_sync_run_logs SET pending_delivery = $2::jsonb, row_count = $3 WHERE id = $1",
+        [logId, {
+          target: { ...target, table: cfg.target_table },
+          fromCursor: {
+            timestamp: cfg.cursor_ts_text, id: cfg.cursor_event_id, sourceKind: cfg.cursor_source_kind,
+          },
+          cursor,
+        }, dataRows.length],
       );
+      await insertRows(conn, cfg.target_table, columns, dataRows);
     }
+    await completeDelivery(query, logId, dataRows.length, cursor);
     return { ok: true, eventType, rowCount: dataRows.length };
   } catch (err) {
-    if (logId) {
-      await db.query(
-        "UPDATE external_sync_run_logs SET finished_at = CURRENT_TIMESTAMP, success = FALSE, error_message = ? WHERE id = ?",
-        [err?.message || String(err), logId],
+    try {
+      await query(
+        `UPDATE external_sync_run_logs SET finished_at = CURRENT_TIMESTAMP, error_message = $2
+         WHERE id = $1 AND success = FALSE`,
+        [logId, err?.message || String(err)],
       );
+    } catch (logError) {
+      syncLogger.error("外庫對接失敗紀錄寫入失敗", { eventType, runId: logId, error: logError.message });
     }
     throw err;
   } finally {
@@ -508,7 +541,32 @@ async function runExternalSyncOnce(eventType = "access_control") {
 
 async function deleteConfig(eventType) {
   const type = requireEventType(eventType);
-  await db.query("UPDATE external_sync_configs SET archived_at = CURRENT_TIMESTAMP WHERE event_type = ? AND archived_at IS NULL", [type]);
+  await withConfigChange(type, (query) => query(
+    "UPDATE external_sync_configs SET archived_at = CURRENT_TIMESTAMP WHERE event_type = ? AND archived_at IS NULL",
+    [type],
+  ));
+}
+
+async function resolvePendingDelivery(eventType, runId, outcome) {
+  const type = requireEventType(eventType);
+  if (!/^[1-9]\d*$/.test(runId) || !["delivered", "retry"].includes(outcome)) {
+    throw new Error("請提供有效的批次 ID 與結果（delivered 或 retry）");
+  }
+  return withDeliveryLock(type, async (query) => {
+    const pending = await getPendingDelivery(type, query);
+    if (pending?.id !== runId) throw new Error("批次 ID 與目前待確認的批次不符");
+    if (outcome === "delivered") {
+      await completeDelivery(query, runId, pending.row_count, pending.pending_delivery.cursor);
+    } else {
+      await query(
+        `UPDATE external_sync_run_logs
+         SET pending_delivery = NULL, finished_at = CURRENT_TIMESTAMP,
+             error_message = CONCAT_WS(' | ', error_message, 'Operator confirmed retry')
+         WHERE id = $1`,
+        [runId],
+      );
+    }
+  }, () => { throw new Error("此外庫對接作業執行中，請稍後再試"); });
 }
 
 module.exports = {
@@ -517,6 +575,8 @@ module.exports = {
   upsertConfig,
   deleteConfig,
   runExternalSyncOnce,
+  getPendingDelivery: (eventType) => getPendingDelivery(requireEventType(eventType)),
+  resolvePendingDelivery,
   testExternalDbConnection,
   listEventTypes,
 };

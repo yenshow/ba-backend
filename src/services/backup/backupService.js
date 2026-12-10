@@ -1,11 +1,14 @@
 /**
- * 備份服務：雙層保留（歸檔 CSV／xlsx + 延後刪除 DB）、按日分檔
+ * 備份服務：原始資料保留於 DB，報表按日歸檔
  * 人流／車輛三區塊報表寫 xlsx（雙工作表）；其餘仍為 CSV
  */
 
 const fs = require("fs");
 const path = require("path");
+const { randomUUID } = require("node:crypto");
+const AdmZip = require("adm-zip");
 const ExcelJS = require("exceljs");
+const { DateTime } = require("luxon");
 const db = require("../../database/db");
 const { getBackupConfig } = require("./backupConfig");
 const logger = require("../../utils/logger");
@@ -14,7 +17,6 @@ const {
   groupRowsByDayKey,
   buildDayCsvFilename,
   buildDayXlsxFilename,
-  toDayKey,
 } = require("./backupDayUtils");
 const {
   copyPicturesForRows,
@@ -23,6 +25,9 @@ const {
 const backupLogger = logger.createLogger("backupService");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
+const VALIDATION_CACHE_LIMIT = 8_192;
+const ARCHIVE_BATCH_DAYS = 7;
+const verifiedFiles = new Map();
 
 // --- 三區塊報表 → xlsx 雙工作表 ---
 
@@ -79,7 +84,6 @@ async function writeReportSectionsXlsx(filepath, sections) {
     });
   }
   await workbook.xlsx.writeFile(filepath);
-  return { filepath, size: fs.statSync(filepath).size };
 }
 
 // --- CSV 匯出 ---
@@ -90,11 +94,6 @@ function escapeCsvCell(value) {
     return `"${JSON.stringify(value).replace(/"/g, '""')}"`;
   }
   return `"${String(value).replace(/"/g, '""').replace(/,/g, ";")}"`;
-}
-
-function writeCsvFile(filepath, content) {
-  fs.writeFileSync(filepath, content, "utf8");
-  return { filepath, size: content.length };
 }
 
 function rowsToCsvContent(rows) {
@@ -115,50 +114,65 @@ function dayBackupCandidatePaths(outputDir, tableName, dayKey) {
   ];
 }
 
-function hasValidDayBackup(outputDir, tableName, dayKey) {
+function hasValidDayBackup(outputDir, tableName, dayKey, filenames) {
   return dayBackupCandidatePaths(outputDir, tableName, dayKey).some((filepath) =>
-    validateBackup(filepath),
+    (!filenames || filenames.has(path.basename(filepath))) && validateBackup(filepath, verifiedFiles),
   );
 }
 
 async function exportRowsToDayCsv(tableName, csvData, outputDir, dayKey) {
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+  const isWorkbook = Array.isArray(csvData?.sections);
+  if (!isWorkbook && !csvData?.length) return null;
+  await fs.promises.mkdir(outputDir, { recursive: true });
+  const filename = isWorkbook
+    ? buildDayXlsxFilename(tableName, dayKey)
+    : buildDayCsvFilename(tableName, dayKey);
+  const filepath = path.join(outputDir, filename);
+  const tempPath = path.join(outputDir, `.${randomUUID()}-${filename}`);
+  try {
+    if (isWorkbook) {
+      await writeReportSectionsXlsx(tempPath, csvData.sections);
+    } else {
+      await fs.promises.writeFile(tempPath, rowsToCsvContent(csvData), "utf8");
+    }
+    if (!validateBackup(tempPath)) throw new Error("歸檔內容驗證失敗");
+    await fs.promises.rename(tempPath, filepath);
+    return filepath;
+  } finally {
+    await fs.promises.unlink(tempPath).catch((error) => {
+      if (error.code !== "ENOENT") {
+        backupLogger.warn("歸檔暫存檔清理失敗", { tempPath, error: error.message });
+      }
+    });
   }
-  if (csvData && Array.isArray(csvData.sections)) {
-    const filepath = path.join(
-      outputDir,
-      buildDayXlsxFilename(tableName, dayKey),
-    );
-    return writeReportSectionsXlsx(filepath, csvData.sections);
-  }
-  if (!csvData?.length) {
-    return null;
-  }
-  const filepath = path.join(outputDir, buildDayCsvFilename(tableName, dayKey));
-  return writeCsvFile(filepath, rowsToCsvContent(csvData));
 }
 
 function getCategoryDir(category) {
-  return (
-    getBackupConfig().directories[category] ||
-    getBackupConfig().directories.root
-  );
+  const { directories } = getBackupConfig();
+  return directories[category] || directories.root;
 }
 
-function validateBackup(filepath) {
+function validateBackup(filepath, cache) {
   try {
-    if (!filepath || !fs.existsSync(filepath)) {
-      return false;
-    }
+    if (!filepath) return false;
+    const stat = fs.statSync(filepath);
+    if (!stat.isFile()) return false;
+    const version = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    if (cache?.get(filepath) === version) return true;
+    let valid = false;
     if (filepath.endsWith(".xlsx")) {
-      return fs.statSync(filepath).size > 0;
-    }
-    if (filepath.endsWith(".csv")) {
+      const workbook = new AdmZip(filepath);
+      valid = Boolean(workbook.getEntry("xl/workbook.xml")) && workbook.test();
+    } else if (filepath.endsWith(".csv")) {
       const content = fs.readFileSync(filepath, "utf8");
-      return content.length > 0 && content.includes(",");
+      const headerEnd = content.indexOf("\n");
+      valid = headerEnd > 0 && content.length > headerEnd + 1 && content.endsWith("\n");
     }
-    return false;
+    if (valid && cache) {
+      cache.set(filepath, version);
+      if (cache.size > VALIDATION_CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    }
+    return valid;
   } catch {
     return false;
   }
@@ -168,7 +182,7 @@ function getRetentionContext() {
   return getRetentionCutoffs(getBackupConfig().retention);
 }
 
-async function archiveTableByDay(options) {
+async function archiveTableByDay(options, retention = getRetentionContext()) {
   const {
     tableName,
     rows,
@@ -180,7 +194,7 @@ async function archiveTableByDay(options) {
     picturePathField = "picture_path",
   } = options;
 
-  const { archiveBeforeDate, timezone } = getRetentionContext();
+  const { archiveBeforeDate, timezone } = retention;
   const outputDir = getCategoryDir(category);
   const archiveRows = (rows || []).filter(
     (r) => r?.[dateField] && new Date(r[dateField]) < archiveBeforeDate,
@@ -188,6 +202,7 @@ async function archiveTableByDay(options) {
 
   let exportedCount = 0;
   const files = [];
+  const failedDays = [];
   const byDay = groupRowsByDayKey(archiveRows, dateField, timezone);
 
   for (const [dayKey, dayRows] of byDay.entries()) {
@@ -195,37 +210,31 @@ async function archiveTableByDay(options) {
       continue;
     }
 
-    let transformInput = dayRows;
-    if (attachmentSubdir) {
-      const backupPathMap = copyPicturesForRows(
-        dayRows,
-        attachmentSubdir,
-        picturePathField,
-        attachmentNamePrefix,
-      );
-      transformInput = dayRows.map((row) => {
-        const url = row?.[picturePathField];
-        const backupRel = url ? backupPathMap.get(url) : null;
-        return backupRel
-          ? { ...row, backup_picture_path: backupRel }
-          : row;
-      });
-    }
-
-    const csvData = csvTransform ? csvTransform(transformInput) : transformInput;
     try {
+      let transformInput = dayRows;
+      if (attachmentSubdir) {
+        const backupPathMap = copyPicturesForRows(
+          dayRows, attachmentSubdir, picturePathField, attachmentNamePrefix,
+        );
+        transformInput = dayRows.map((row) => {
+          const backupPath = backupPathMap.get(row?.[picturePathField]);
+          return backupPath ? { ...row, backup_picture_path: backupPath } : row;
+        });
+      }
+      const csvData = csvTransform ? await csvTransform(transformInput) : transformInput;
       const written = await exportRowsToDayCsv(
         tableName,
         csvData,
         outputDir,
         dayKey,
       );
-      if (written?.filepath && validateBackup(written.filepath)) {
+      if (written) {
         exportedCount += dayRows.length;
-        files.push(written.filepath);
+        files.push(written);
       }
     } catch (error) {
-      backupLogger.warn("按日 CSV 匯出失敗", {
+      failedDays.push(dayKey);
+      backupLogger.warn("按日歸檔失敗", {
         tableName,
         dayKey,
         error: error?.message || String(error),
@@ -238,8 +247,51 @@ async function archiveTableByDay(options) {
     tableName,
     count: exportedCount,
     files: { csv: files },
-    success: true,
+    success: failedDays.length === 0,
+    failedDays,
   };
+}
+
+async function archivePendingDays({ loadRows, ...options }, retention = getRetentionContext()) {
+  const { archiveStartDate, archiveBeforeDate, timezone } = retention;
+  const { tableName, category = "default" } = options;
+  const outputDir = getCategoryDir(category);
+  const filenames = new Set(await fs.promises.readdir(outputDir).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }));
+  const result = { tableName, count: 0, files: { csv: [] }, success: true, failedDays: [] };
+  const pendingDays = [];
+  let day = DateTime.fromJSDate(archiveStartDate, { zone: timezone });
+  const archiveRange = async (end) => {
+    if (!pendingDays.length) return;
+    const days = pendingDays.splice(0);
+    let rows;
+    try {
+      rows = await loadRows(end.toJSDate(), days[0].toJSDate());
+    } catch (error) {
+      const failedDays = days.map((date) => date.toISODate());
+      result.failedDays.push(...failedDays);
+      backupLogger.warn("歸檔來源查詢失敗", { tableName, failedDays, error: error?.message || String(error) });
+      return;
+    }
+    const exported = await archiveTableByDay({ ...options, rows }, retention);
+    result.count += exported.count;
+    result.files.csv.push(...exported.files.csv);
+    result.failedDays.push(...exported.failedDays);
+  };
+  while (day.toMillis() < archiveBeforeDate.getTime()) {
+    if (hasValidDayBackup(outputDir, tableName, day.toISODate(), filenames)) {
+      await archiveRange(day);
+    } else {
+      pendingDays.push(day);
+    }
+    day = day.plus({ days: 1 });
+    if (pendingDays.length === ARCHIVE_BATCH_DAYS) await archiveRange(day);
+  }
+  await archiveRange(day);
+  result.success = result.failedDays.length === 0;
+  return result;
 }
 
 async function getPeopleCountingForBackup(beforeDate, startDate = "-infinity") {
@@ -382,6 +434,7 @@ async function getOperationalEventsForBackup(beforeDate, startDate = "-infinity"
 
 module.exports = {
   archiveTableByDay,
+  archivePendingDays,
   validateBackup,
   getRetentionContext,
   getPeopleCountingForBackup,

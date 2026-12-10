@@ -420,7 +420,7 @@ const resolveHcnetSdkPort = (deviceConfig, modelPort, fallbackPort = 8000) => {
 };
 
 /** 批次查詢設備顯示名稱（id → name） */
-const getDeviceNameByIds = async (deviceIds) => {
+const getDeviceNameByIds = async (deviceIds, query = db.query) => {
   const ids = [
     ...new Set(
       (deviceIds || [])
@@ -429,7 +429,7 @@ const getDeviceNameByIds = async (deviceIds) => {
     ),
   ];
   if (ids.length === 0) return new Map();
-  const rows = await db.query(
+  const rows = await query(
     "SELECT id, name FROM active_devices WHERE id = ANY(?::int[])",
     [ids.map((x) => Math.trunc(x))],
   );

@@ -5,7 +5,7 @@
  *   npm run test:security:management-audit-coverage
  *
  * 靜態：initSchema 全部資料表必須歸類為「應稽核」或「刻意排除」，且應稽核表皆在 coverage。
- * DB（有連線時）：確認 v9 migration、每張應稽核表皆有 audit_management_change trigger，
+ * DB（有連線時）：確認現行 migration、每張應稽核表皆有 audit_management_change trigger，
  *   並以 system_settings.value 摘要寫入做一次行為煙測。
  */
 const assert = require("node:assert/strict");
@@ -40,6 +40,7 @@ const INTENTIONAL_EXCLUSIONS = new Set([
   "person_sync_job_items",
   "person_sync_job_warnings",
   "isapi_access_events",
+  "soyal_access_events",
   "ladder_sdk_events",
   "environment_readings",
   "environment_readings_aggregated",
@@ -123,13 +124,14 @@ function extractTriggerArray(kind) {
 
 async function runStaticChecks() {
   const coverage = getManagementAuditCoverage();
-  assert.equal(coverage.auditMigration, "management_audit_fields_v9");
+  assert.equal(coverage.auditMigration, "management_audit_fields_v10");
   assert.ok(coverage.auditedTables.includes("location_systems"));
   assert.ok(coverage.auditedTables.includes("system_settings"));
   assert.ok(coverage.auditedTables.includes("alert_camera_linkages"));
   assert.ok(coverage.auditedTables.includes("person_location_access"));
   assert.ok(coverage.auditedTables.includes("person_elevator_floor_access"));
   assert.ok(coverage.auditedMappingTables.includes("security_schedule_rule_locations"));
+  assert.ok(coverage.auditedMappingTables.includes("soyal_person_mappings"));
 
   const triggerSet = new Set(coverage.allTriggerTables);
   const initTables = listInitSchemaTables();
@@ -181,6 +183,7 @@ async function runStaticChecks() {
   assert.match(ps1, /data-archive\/audit/);
   assert.match(ps1, /操作者帳號/);
   assert.match(ps1, /地點系統設定/);
+  assert.match(ps1, /soyal_person_mappings\s*= '701 人員對應'/);
   assert.doesNotMatch(ps1, /IncludeAll|-Type\b|Write-AuditXlsx|jsonl/);
 
   console.log(
@@ -299,6 +302,42 @@ async function runDbChecks(coverage) {
     assert.ok(lsHit, "location_systems.system_config 更新應寫入稽核");
     assert.ok(lsHit.details?.after?.system_config?.sha256, "system_config 應為摘要");
 
+    await client.query("SAVEPOINT soyal_audit_probe");
+    const { rows: [device] } = await client.query(`
+      INSERT INTO devices (name, model_id, type_code)
+      SELECT '__audit_soyal_probe__', id, type_code FROM device_models ORDER BY id LIMIT 1
+      RETURNING id
+    `);
+    const { rows: [person] } = await client.query(`
+      INSERT INTO persons (employee_no) VALUES ('__audit_soyal_probe__') RETURNING id
+    `);
+    const { rows: [mapping] } = await client.query(`
+      INSERT INTO soyal_person_mappings (device_id, user_address, person_id)
+      VALUES ($1, 1, $2) RETURNING id
+    `, [device.id, person.id]);
+    await client.query("UPDATE soyal_person_mappings SET user_address = 2 WHERE id = $1", [mapping.id]);
+    await client.query("DELETE FROM soyal_person_mappings WHERE id = $1", [mapping.id]);
+    const { rows: mappingAudit } = await client.query(`
+      SELECT action, details FROM management_audit_events
+      WHERE target_type = 'soyal_person_mappings' AND target_id = $1
+        AND actor_id = 1 AND request_id = 'audit-coverage-req'
+      ORDER BY id
+    `, [String(mapping.id)]);
+    assert.deepEqual(mappingAudit, [
+      { action: "insert", details: {
+        changed_fields: ["device_id", "person_id", "user_address"], before: {},
+        after: { device_id: device.id, person_id: person.id, user_address: 1 },
+      } },
+      { action: "update", details: {
+        changed_fields: ["user_address"], before: { user_address: 1 }, after: { user_address: 2 },
+      } },
+      { action: "delete", details: {
+        changed_fields: ["device_id", "person_id", "user_address"],
+        before: { device_id: device.id, person_id: person.id, user_address: 2 }, after: {},
+      } },
+    ]);
+    await client.query("ROLLBACK TO SAVEPOINT soyal_audit_probe");
+
     await client.query(`
       UPDATE system_settings
       SET archived_at = clock_timestamp()
@@ -322,7 +361,7 @@ async function runDbChecks(coverage) {
   }
 
   console.log(
-    `db OK: migration=${coverage.auditMigration}, triggers=${present.size}, smoke=settings+location_systems`,
+    `db OK: migration=${coverage.auditMigration}, triggers=${present.size}, smoke=settings+location_systems+soyal`,
   );
 
   await db.close().catch(() => {});

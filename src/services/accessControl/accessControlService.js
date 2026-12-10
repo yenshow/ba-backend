@@ -847,6 +847,7 @@ async function deleteCardInfo(deviceId, cardNo) {
  * @param {object} options
  * @param {'open'|'close'|'alwaysOpen'|'alwaysClose'} options.cmd
  * @param {number} [options.doorNo=1]
+ * @param {{locationId: number, role: 'entry'|'exit', area: number, node: number, door: number, ioBank: 'Main'|'WG'}} [options.soyalEndpoint]
  * @param {object} [options.operationalEvent]
  * @param {number|null} [options.operationalEvent.actorUserId]
  * @param {boolean} [options.operationalEvent.fromAlertLinkage]
@@ -880,7 +881,7 @@ async function controlRemoteDoor(deviceId, options = {}) {
       const cfg = materializeDeviceConfig(rawDevice.config || {}) || {};
       return controlSoyalRemoteDoor(
         { ...rawDevice, config: cfg },
-        { ...options, cmd, doorNo },
+        { ...options, cmd },
       );
     }
   }
@@ -985,52 +986,54 @@ async function controlSoyalRemoteDoor(device, options = {}) {
     throw createApiError(C.BAD_REQUEST, "701 設備缺少 TCP-Link 主機或登入帳號");
   }
 
-  const bindings = await loadSoyalLocationBindings();
-  const forDevice = bindings.filter((b) => b.deviceId === deviceId);
-  const preferred =
-    forDevice.find((b) => b.role === "entry") || forDevice[0] || null;
-  const area =
-    options.area != null
-      ? Number(options.area)
-      : preferred?.area != null
-        ? Number(preferred.area)
-        : Number(linkCfg.area) || 0;
-  const node =
-    options.node != null
-      ? Number(options.node)
-      : preferred?.node != null
-        ? Number(preferred.node)
-        : Number(linkCfg.nodeStart) || 1;
-  // Pp：明確指定 > doorNo > 地點綁定 door（1-based → 0-based）
-  const point =
-    options.point != null
-      ? Number(options.point)
-      : options.doorNo != null
-        ? Math.max(0, Number(options.doorNo) - 1)
-        : preferred?.door != null
-          ? Math.max(0, Number(preferred.door) - 1)
-          : 0;
+  const selected = options.soyalEndpoint;
+  if (
+    options.doorNo != null || !selected ||
+    !Number.isSafeInteger(selected.locationId) || selected.locationId < 1 ||
+    !["entry", "exit"].includes(selected.role) ||
+    !Number.isInteger(selected.area) || selected.area < 0 || selected.area > 15 ||
+    !Number.isInteger(selected.node) || selected.node < 1 || selected.node > 254 ||
+    !Number.isInteger(selected.door) || selected.door < 1 || selected.door > 255 ||
+    !["Main", "WG"].includes(selected.ioBank)
+  ) {
+    throw createApiError(C.BAD_REQUEST, "請從地點選擇完整的 701 入口或出口門點");
+  }
+
+  const bindings = await loadSoyalLocationBindings({ force: true });
+  const choices = bindings.filter((b) => b.locationId === selected.locationId && b.role === selected.role);
+  const [binding] = choices;
+  if (choices.length !== 1 || binding.deviceId !== deviceId) {
+    throw createApiError(C.BAD_REQUEST, "701 門點未綁定或有多筆綁定");
+  }
+
+  const { area, node, door, role, systemConfig } = binding;
+  const ioBank = systemConfig[`${role}_soyal_io_bank`];
+  if (
+    systemConfig[`${role}_soyal_area`] !== area ||
+    systemConfig[`${role}_soyal_node`] !== node ||
+    systemConfig[`${role}_soyal_door`] !== door ||
+    area !== selected.area || node !== selected.node ||
+    door !== selected.door || ioBank !== selected.ioBank
+  ) {
+    throw createApiError(C.BAD_REQUEST, "701 門點設定缺失或已變更，請重新載入地點");
+  }
+  if (bindings.some((b) => b.deviceId === deviceId && b.locationId !== binding.locationId &&
+    b.area === area && b.node === node && b.door === door)) {
+    throw createApiError(C.BAD_REQUEST, "701 輸出點同時綁定多個地點");
+  }
+  const point = door - 1;
 
   const oe = options.operationalEvent || {};
   const fromAlertLinkage = Boolean(oe.fromAlertLinkage);
   const deviceName = device?.name || `設備 #${deviceId}`;
-  const placeCtx = preferred
-    ? {
-        locationId: preferred.locationId,
-        systemId: preferred.systemId,
-        zoneName: preferred.zoneName,
-        locationName: preferred.locationName,
-        placeLabel: preferred.locationName,
-        deviceRole: preferred.role,
-      }
-    : await loadPlaceContextByAccessDeviceId(deviceId);
+  const { locationId, systemId, zoneName, locationName } = binding;
 
   const recordOe = (success, errorMessage = null) => {
     void operationalEventService.recordEvent({
       source: fromAlertLinkage ? "alert_linkage" : "people_counting",
       event_kind: "control_write",
-      location_id: placeCtx.locationId,
-      system_id: placeCtx.systemId,
+      location_id: locationId,
+      system_id: systemId,
       device_id: deviceId,
       bit_key: `access_door:${cmd}`,
       new_value: success ? true : null,
@@ -1041,7 +1044,7 @@ async function controlSoyalRemoteDoor(device, options = {}) {
         success,
         errorMessage,
         fromAlertLinkage,
-        placeLabel: placeCtx.placeLabel,
+        placeLabel: locationName,
       }),
       ref_table: fromAlertLinkage ? "alerts" : "devices",
       ref_id: fromAlertLinkage
@@ -1057,7 +1060,9 @@ async function controlSoyalRemoteDoor(device, options = {}) {
         area,
         node,
         point,
-        doorNo: options.doorNo ?? null,
+        doorNo: door,
+        deviceRole: role,
+        ioBank,
         ...(errorMessage
           ? { errorMessage: String(errorMessage).slice(0, 500) }
           : {}),
@@ -1074,15 +1079,15 @@ async function controlSoyalRemoteDoor(device, options = {}) {
       pulse: cmd === "open",
     });
     recordOe(true);
-    if (!fromAlertLinkage && cmd === "open" && placeCtx.locationId != null) {
+    if (!fromAlertLinkage && cmd === "open") {
       const { emitIsapiAccessEvent } = require("../websocket/websocketService");
       emitIsapiAccessEvent({
         source: "manual",
-        locationId: placeCtx.locationId,
+        locationId,
         deviceId,
-        deviceRole: placeCtx.deviceRole,
-        zoneName: placeCtx.zoneName,
-        locationName: placeCtx.locationName,
+        deviceRole: role,
+        zoneName,
+        locationName,
         eventLabel: "手動開門",
       });
     }
@@ -1093,6 +1098,9 @@ async function controlSoyalRemoteDoor(device, options = {}) {
       area,
       node,
       point,
+      doorNo: door,
+      deviceRole: role,
+      ioBank,
       status: "command_acked",
     };
   } catch (err) {

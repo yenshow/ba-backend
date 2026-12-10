@@ -13,6 +13,7 @@ const {
   resolveAccessStrangerDisplay,
   resolveVerifyMethodLabel,
   resolveMaskLabel,
+  resolveAlcoholConcentration,
   shouldDisplayAccessEventPicture,
 } = require("../accessControlLogLabels");
 const {
@@ -183,6 +184,7 @@ async function getAccessControlSiteLogs(options = {}) {
       personName: personInfo?.personName || devicePersonName || "",
       employeeId,
     });
+    const alcohol = resolveAlcoholConcentration(payload);
     return {
       id: `isapi-${row.id}`,
       personId: personInfo?.personId ?? null,
@@ -194,6 +196,8 @@ async function getAccessControlSiteLogs(options = {}) {
       eventLabel: stranger.eventLabel,
       verifyMethod: verifyMethodLabel,
       mask: resolveMaskLabel(payload),
+      alcoholValue: alcohol?.value ?? null,
+      alcoholUnit: alcohol?.unit ?? null,
       timestamp: row.event_time,
       deviceScreenshotUrl: shouldDisplayAccessEventPicture(
         payload,

@@ -20,8 +20,33 @@ const deferred = () => {
   return { wait, release };
 };
 
+test("operations on the same endpoint stay in order across lanes after a failure", async () => {
+  const endpoint = { host: "queue-fixture", port: 502, unitId: 1 };
+  const first = deferred();
+  const second = deferred();
+  const order = [];
+  const firstOperation = client.runOnEndpoint(endpoint, async () => {
+    await first.wait;
+    throw new Error("fixture failure");
+  });
+  const secondOperation = client.runOnEndpoint(endpoint, () => {
+    order.push("standard");
+    return second.wait;
+  });
+  const priorityOperation = limiter.runWithPriority(() =>
+    client.runOnEndpoint(endpoint, () => order.push("priority")));
+  assert.deepEqual(order, []);
+  first.release();
+  await assert.rejects(firstOperation, /fixture failure/);
+  assert.deepEqual(order, ["standard"]);
+  second.release();
+  await Promise.all([secondOperation, priorityOperation]);
+  assert.deepEqual(order, ["standard", "priority"]);
+});
+
 test("priority reads can start while routine slots are held by slow reads", async () => {
   const slow = deferred();
+  const initialPriority = limiter.getStats().priority.startedCount;
   const jobs = Array.from({ length: 20 }, () => limiter.run(() => slow.wait));
   try {
     assert.equal(limiter.getStats().standard.activeCount, 10);
@@ -36,7 +61,7 @@ test("priority reads can start while routine slots are held by slow reads", asyn
     await priorityReads;
     const stats = limiter.getStats();
     assert.equal(stats.standard.queueSize, 10);
-    assert.equal(stats.priority.startedCount, 2);
+    assert.equal(stats.priority.startedCount - initialPriority, 2);
     assert.ok(stats.priority.waitP95Ms >= 0);
     assert.equal(stats.peakQueueSize, 10);
   } finally {
@@ -77,6 +102,44 @@ test("queued work keeps its lane when another lane frees capacity", async () => 
     await Promise.all([...standardJobs, ...priorityJobs, parent]);
     await child;
   }
+});
+
+test("waiting jobs on one endpoint count towards both lane limits and expire without executing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = deferred();
+  const endpoint = "saturated";
+  const running = limiter.run(() => gate.wait, endpoint);
+  const initial = limiter.getStats();
+  let started = 0;
+  const enqueue = () => limiter.run(() => { started++; }, endpoint);
+  const standard = Array.from({ length: initial.standard.queueLimit }, enqueue);
+  const priority = limiter.runWithPriority(() => Array.from({ length: initial.priority.queueLimit }, enqueue));
+  const expired = Promise.all([...standard, ...priority].map((job) => assert.rejects(job, { code: "MODBUS_BUSY" })));
+  try {
+    await assert.rejects(enqueue(), { code: "MODBUS_BUSY" });
+    await assert.rejects(limiter.runWithPriority(enqueue), { code: "MODBUS_BUSY" });
+    assert.equal(limiter.getStats().queueSize, standard.length + priority.length);
+    t.mock.timers.tick(initial.queueWaitLimitMs);
+    await expired;
+    assert.equal(started, 0);
+    const stats = limiter.getStats();
+    assert.equal(stats.queueSize, 0);
+    assert.equal(stats.standard.expiredCount - initial.standard.expiredCount, standard.length);
+    assert.equal(stats.priority.expiredCount - initial.priority.expiredCount, priority.length);
+    assert.equal(stats.standard.rejectedCount - initial.standard.rejectedCount, 1);
+    assert.equal(stats.priority.rejectedCount - initial.priority.rejectedCount, 1);
+  } finally {
+    gate.release();
+    await running;
+  }
+});
+
+test("an overloaded batch rejects with a service error instead of reporting a device failure", async (t) => {
+  const { createApiError } = require("../../src/utils/apiErrors");
+  t.mock.method(client, "readHoldingRegisters", async () => { throw createApiError("MODBUS_BUSY"); });
+  await assert.rejects(batch.batchRead([{
+    host: "busy-fixture", port: 502, unitId: 1, registerType: "holding", address: 1,
+  }]), { code: "MODBUS_BUSY", statusCode: 503 });
 });
 
 test("batch reads admit up to ten devices and preserve result order", async (t) => {

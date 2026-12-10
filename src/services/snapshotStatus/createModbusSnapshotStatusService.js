@@ -4,6 +4,7 @@
  */
 
 const locationService = require("../location/locationService");
+const { isModbusBusy } = require("../devices/modbusGlobalLimiter");
 const systemAlert = require("../alerts/systemAlertHelper");
 const alertService = require("../alerts/alertService");
 const {
@@ -121,6 +122,7 @@ function createModbusSnapshotStatusService(config) {
       try {
         raw = await readAllStatusPoints(statusPoints, deviceId, modbus);
       } catch (err) {
+        if (isModbusBusy(err)) throw err;
         readError = err.message || String(err);
         raw = {};
       }
@@ -204,6 +206,7 @@ function createModbusSnapshotStatusService(config) {
       );
       items = settled.map((r, idx) => {
         if (r.status === "fulfilled") return r.value;
+        if (isModbusBusy(r.reason)) throw r.reason;
         const t = triples[idx];
         return fallbackItem(
           t.zone,

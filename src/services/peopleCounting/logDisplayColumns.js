@@ -10,6 +10,7 @@ const PEOPLE_COUNTING_LOG_COLUMN_KEYS = [
   "name",
   "verify_method",
   "mask",
+  "alcohol_value",
   "similarity",
   "event",
   "time",
@@ -22,6 +23,7 @@ const PEOPLE_COUNTING_LOG_COLUMN_LABELS = {
   name: "姓名",
   verify_method: "方式",
   mask: "口罩",
+  alcohol_value: "酒精數值",
   similarity: "準確度",
   event: "事件",
   time: "時間",
@@ -33,7 +35,10 @@ const TOGGLEABLE_KEYS = PEOPLE_COUNTING_LOG_COLUMN_KEYS.filter(
   (k) => !REQUIRED_KEYS.has(k),
 );
 
-const DEFAULT_LOG_DISPLAY_COLUMNS = [...PEOPLE_COUNTING_LOG_COLUMN_KEYS];
+/** 預設不顯示酒精數值（需地點勾選） */
+const DEFAULT_LOG_DISPLAY_COLUMNS = PEOPLE_COUNTING_LOG_COLUMN_KEYS.filter(
+  (k) => k !== "alcohol_value",
+);
 
 function normalizeLogDisplayColumns(raw) {
   if (!Array.isArray(raw) || raw.length === 0) {

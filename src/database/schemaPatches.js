@@ -218,6 +218,9 @@ async function ensureExternalIntegrationTables(pool) {
     )
   `);
   await pool.query(`
+    ALTER TABLE external_sync_run_logs ADD COLUMN IF NOT EXISTS pending_delivery JSONB;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_external_sync_one_pending_delivery
+    ON external_sync_run_logs(config_id) WHERE pending_delivery IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_external_sync_run_logs_config_time
     ON external_sync_run_logs(config_id, started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_external_sync_run_logs_success
@@ -1431,7 +1434,7 @@ async function ensureDevicesEnabledColumn(pool) {
   `);
 }
 
-/** AUTH-04：管理員重設後強制使用者改密 */
+/** 舊版首登改密旗標，供升級時辨認待改密的平台管理員。 */
 async function ensureUsersMustChangePasswordColumn(pool) {
   await pool.query(`
     ALTER TABLE users

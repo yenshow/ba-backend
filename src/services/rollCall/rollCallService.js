@@ -35,16 +35,7 @@ const {
   pickPrimarySession,
 } = require("./rollCallWindow");
 
-let reconcileChain = Promise.resolve();
-
-const enqueueReconcile = (fn) => {
-  const run = reconcileChain.then(fn, fn);
-  reconcileChain = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
-};
+let reconcileInFlight = null;
 
 const normalizeMediaPath = (raw) => {
   const value = raw != null ? String(raw).trim() : "";
@@ -516,15 +507,6 @@ const applyFaceMatches = async (
       effectiveStart = new Date(statsResetAt).toISOString();
     }
   }
-  const events = await db.query(
-    `SELECT id, device_id, event_time, payload
-     FROM isapi_access_events
-     WHERE device_id = ANY(?::int[])
-       AND event_time >= ?
-       AND event_time < ?
-     ORDER BY event_time ASC`,
-    [deviceIds, effectiveStart, endIso],
-  );
   const attendance = await db.query(
     `SELECT id, employee_no, full_name, status, source
      FROM included_roll_call_attendance
@@ -536,6 +518,16 @@ const applyFaceMatches = async (
     const no = row.employee_no != null ? String(row.employee_no).trim() : "";
     if (no && !byNo.has(no)) byNo.set(no, row);
   }
+  if (![...byNo.values()].some((row) => canFacePromoteAttendanceStatus(row.status))) return;
+  const events = await db.query(
+    `SELECT id, device_id, event_time, payload
+     FROM isapi_access_events
+     WHERE device_id = ANY(?::int[])
+       AND event_time >= ?
+       AND event_time < ?
+     ORDER BY event_time ASC, id ASC`,
+    [deviceIds, effectiveStart, endIso],
+  );
   for (const event of events || []) {
     const payload =
       event.payload && typeof event.payload === "object" ? event.payload : {};
@@ -726,7 +718,12 @@ const reconcileToday = async () => {
   }
 };
 
-const reconcileTodayQueued = () => enqueueReconcile(() => reconcileToday());
+const reconcileTodayQueued = () => {
+  reconcileInFlight ??= reconcileToday().finally(() => {
+    reconcileInFlight = null;
+  });
+  return reconcileInFlight;
+};
 
 const countBySession = async (sessionIds) => {
   const map = new Map();

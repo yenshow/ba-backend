@@ -388,6 +388,7 @@ async function readDeviceEnvSnapshotViaModbus(deviceId, deviceConfigRaw) {
     deviceReadingSnapshotCache.setDeviceReading(deviceId, result);
     return result;
   } catch (err) {
+    if (err?.code === C.MODBUS_BUSY) throw err;
     const result = {
       deviceId,
       status: "offline",

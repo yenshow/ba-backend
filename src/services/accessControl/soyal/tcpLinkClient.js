@@ -106,15 +106,21 @@ const invokeLinkJson = (link, command, expectedResp = 3) =>
         return;
       }
 
+      const expectedList = Array.isArray(expectedResp)
+        ? expectedResp.map((n) => Number(n))
+        : [Number(expectedResp)];
       const matched = response.resp_array.filter(
         (row) =>
           Number(row?.c_cmd) === Number(command.c_cmd) &&
-          Number(row?.c_resp) === Number(expectedResp),
+          expectedList.includes(Number(row?.c_resp)),
       );
       if (matched.length === 0) {
+        const actual = (response.resp_array || [])
+          .map((r) => `c_cmd=${r?.c_cmd},c_resp=${r?.c_resp}`)
+          .join("; ");
         finish(
           new Error(
-            `預期 c_cmd=${command.c_cmd}, c_resp=${expectedResp}，實際未匹配`,
+            `預期 c_cmd=${command.c_cmd}, c_resp∈[${expectedList.join(",")}]，實際未匹配（${actual || "empty"}）`,
           ),
         );
         return;
@@ -167,6 +173,118 @@ const queryControllerIo = (link, { area, startNode, endNode }) => {
     },
     3,
   );
+};
+
+/**
+ * 協定轉發（c_cmd=2000；Hex 從裝置功能碼起）
+ * @param {{ area?: number, node: number, hex: string }} opts
+ * @param {number|number[]} expectedResp 3＝有資料、4＝ACK；預設 [3,4]
+ */
+const invokeProtocolHex = (link, opts = {}, expectedResp = [3, 4]) => {
+  const area = Number(opts.area) || 0;
+  const node = Number(opts.node);
+  let hex = String(opts.hex || "")
+    .trim()
+    .replace(/^0x/i, "")
+    .replace(/\s+/g, "");
+  if (!Number.isFinite(node) || node < 1) {
+    return Promise.reject(new Error("701 2000 須指定有效站號"));
+  }
+  if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length < 2 || hex.length % 2 !== 0) {
+    return Promise.reject(new Error("701 2000 Hex 無效"));
+  }
+  return invokeLinkJson(
+    link,
+    {
+      c_cmd: 2000,
+      Area: area,
+      Node: Math.trunc(node),
+      Hex: `0x${hex.toUpperCase()}`,
+    },
+    expectedResp,
+  ).then((result) => {
+    const row = result.matched?.[0] || {};
+    const parsed = parseProtocolHexResponse(row.Hex ?? row.hex);
+    return { ...result, row, parsed };
+  });
+};
+
+/**
+ * 解析 2000 回傳 Hex 內層短幀（7E …）
+ * @returns {{ ok: boolean, kind: 'ack'|'nack'|'data'|'unknown', functionCode: number|null, sourceNode: number|null, data: Buffer|null, rawHex: string }}
+ */
+const parseProtocolHexResponse = (hexValue) => {
+  const rawHex = String(hexValue || "")
+    .trim()
+    .replace(/^0x/i, "")
+    .replace(/\s+/g, "");
+  const empty = {
+    ok: false,
+    kind: "unknown",
+    functionCode: null,
+    sourceNode: null,
+    data: null,
+    rawHex,
+  };
+  if (!rawHex || rawHex.length % 2 !== 0) return empty;
+  let buf;
+  try {
+    buf = Buffer.from(rawHex, "hex");
+  } catch {
+    return empty;
+  }
+  // 尋找短幀 7E
+  let start = buf.indexOf(0x7e);
+  if (start < 0) {
+    return { ...empty, data: buf };
+  }
+  const frame = buf.subarray(start);
+  if (frame.length < 4) return { ...empty, rawHex: frame.toString("hex") };
+  // 7E | Len | NodeOr00 | Func | …
+  const func = frame[3];
+  const sourceNode = frame[2];
+  if (func === 0x04) {
+    return {
+      ok: true,
+      kind: "ack",
+      functionCode: func,
+      sourceNode,
+      data: null,
+      rawHex: frame.toString("hex"),
+    };
+  }
+  if (func === 0x05) {
+    return {
+      ok: false,
+      kind: "nack",
+      functionCode: func,
+      sourceNode,
+      data: null,
+      rawHex: frame.toString("hex"),
+    };
+  }
+  if (func === 0x03) {
+    // 7E Len 00 03 SrcId | data… | xor sum
+    const dataStart = 5;
+    const dataEnd = Math.max(dataStart, frame.length - 2);
+    const data = frame.subarray(dataStart, dataEnd);
+    return {
+      ok: true,
+      kind: "data",
+      functionCode: func,
+      sourceNode: frame[4] ?? sourceNode,
+      data,
+      rawHex: frame.toString("hex"),
+    };
+  }
+  return {
+    ok: true,
+    kind: "unknown",
+    functionCode: func,
+    sourceNode,
+    data: frame.subarray(4),
+    rawHex: frame.toString("hex"),
+  };
 };
 
 /**
@@ -236,16 +354,23 @@ const parseControllerStatusRows = (matchedRows, startNode, endNode) => {
   return out;
 };
 
+const normalizeIoState = (value, on, off) => {
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
+  const state = String(value ?? "").trim().replace(/[,\s]+$/, "").toLowerCase();
+  if (state === "1" || on.includes(state)) return true;
+  if (state === "0" || off.includes(state)) return false;
+  return null;
+};
+
 const normalizeIoPoint = (value) => {
   if (value == null) return null;
-  if (typeof value === "object") {
-    return {
-      door: value.Door ?? value.door ?? null,
-      doorRelay: value["Door Relay"] ?? value.doorRelay ?? value.Relay ?? null,
-      alarming: value.Alarming ?? value.alarming ?? null,
-    };
-  }
-  return { door: String(value), doorRelay: null, alarming: null };
+  const point = typeof value === "object" ? value : { Door: value };
+  return {
+    door: normalizeIoState(point.Door ?? point.door, ["open"], ["close", "closed"]),
+    doorRelay: normalizeIoState(point["Door Relay"] ?? point.doorRelay ?? point.Relay, ["on"], ["off"]),
+    alarming: normalizeIoState(point.Alarming ?? point.alarming, ["on"], ["off"]),
+  };
 };
 
 /**
@@ -255,22 +380,28 @@ const parseControllerIoRows = (matchedRows) => {
   const out = [];
   for (const row of matchedRows || []) {
     const area = Number(row.Area ?? 0);
-    const node = Number(
-      row.Node ?? row.Start ?? row["Start Node"] ?? row.node ?? 0,
-    );
-    out.push({
-      area,
-      node,
-      main: normalizeIoPoint(row.Main ?? row.main),
-      wg: normalizeIoPoint(row.WG ?? row.wg ?? row.Wg),
-      raw: row,
-    });
+    const stations = Array.isArray(row.Array) ? row.Array : [row];
+    for (const station of stations) {
+      const node = Number(station?.Node ?? station?.Start ?? station?.["Start Node"] ?? station?.node);
+      if (!Number.isInteger(node) || node < 1) continue;
+      const channels = Array.isArray(station.SubArray) ? station.SubArray : [];
+      const byChannel = new Map(channels.map((channel) => [channel?.SubNode, channel]));
+      out.push({
+        area,
+        node,
+        main: normalizeIoPoint(byChannel.get("Main") ?? station.Main ?? station.main),
+        wg: normalizeIoPoint(byChannel.get("WG") ?? station.WG ?? station.wg ?? station.Wg),
+        raw: station,
+      });
+    }
   }
   return out;
 };
 
 module.exports = {
   invokeLinkJson,
+  invokeProtocolHex,
+  parseProtocolHexResponse,
   queryServerInfo,
   queryControllerStatus,
   queryControllerIo,

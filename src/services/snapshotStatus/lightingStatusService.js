@@ -7,6 +7,7 @@
  */
 
 const db = require("../../database/db");
+const { isModbusBusy } = require("../devices/modbusGlobalLimiter");
 const {
   resolveDeviceConfig,
   readSnapshotPoints,
@@ -183,6 +184,7 @@ async function buildLightingSnapshotItem(row) {
     raw = merged.raw;
     readError = merged.readError;
   } catch (err) {
+    if (isModbusBusy(err)) throw err;
     readError = err?.message || String(err || "無法讀取照明設備資料");
     raw = {};
   }

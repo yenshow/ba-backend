@@ -198,6 +198,7 @@ function validateLocationData(locationData, isUpdate = false) {
       }
     }
   } else if (effectiveDataSource === DATA_SOURCE.ACCESS_CONTROL) {
+    // 出口選填：僅入口必填（對齊 people-counting.md）
     if (
       !isUpdate &&
       (!Array.isArray(entryDeviceIds) || entryDeviceIds.length === 0)
@@ -205,15 +206,6 @@ function validateLocationData(locationData, isUpdate = false) {
       throwApiError(
         C.PEOPLE_COUNTING_VALIDATION_FAILED,
         "至少需要選擇一個門禁入口設備",
-      );
-    }
-    if (
-      !isUpdate &&
-      (!Array.isArray(exitDeviceIds) || exitDeviceIds.length === 0)
-    ) {
-      throwApiError(
-        C.PEOPLE_COUNTING_VALIDATION_FAILED,
-        "至少需要選擇一個門禁出口設備",
       );
     }
     if (
@@ -224,16 +216,6 @@ function validateLocationData(locationData, isUpdate = false) {
       throwApiError(
         C.PEOPLE_COUNTING_VALIDATION_FAILED,
         "至少需要選擇一個門禁入口設備",
-      );
-    }
-    if (
-      isUpdate &&
-      exitDeviceIds !== undefined &&
-      (!Array.isArray(exitDeviceIds) || exitDeviceIds.length === 0)
-    ) {
-      throwApiError(
-        C.PEOPLE_COUNTING_VALIDATION_FAILED,
-        "至少需要選擇一個門禁出口設備",
       );
     }
     const entrySet = new Set(

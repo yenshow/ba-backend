@@ -2,8 +2,13 @@
  * 701 LOG_BYPASS 100-byte 事件解碼（對齊 Test-701BA-v3.ps1 Convert-EventRecord）
  */
 
-const readUInt16Be = (buf, offset) =>
-  (buf[offset] << 8) | buf[offset + 1];
+const NORMAL_ACCESS_CODE = 0x0b;
+const INVALID_CARD_CODE = 0x03;
+function classifySoyalEvent(logCode) {
+  if (logCode === NORMAL_ACCESS_CODE) return "success";
+  if (logCode === INVALID_CARD_CODE) return "failed";
+  return "unknown";
+}
 
 /**
  * @param {Buffer|Uint8Array} packet
@@ -46,9 +51,11 @@ const decodeSoyalEventPacket = (packet) => {
       : controllerNodeTail >= 1 && controllerNodeTail <= 254
         ? controllerNodeTail
         : readerNode;
-  const door = Math.max(1, buf[19] || 1);
+  const door = buf[19] || 1;
   const logCode = buf[1];
-  const userAddress = readUInt16Be(buf, 11);
+  // M03 的相同位置可含非零值，但 701 並未識別有效的使用者位址。
+  const rawUserAddress = buf.readUInt16BE(11);
+  const userAddress = logCode === INVALID_CARD_CODE ? 0 : rawUserAddress;
   const logSubcode = buf[13];
   const logSubfunction = buf[14];
 
@@ -61,24 +68,14 @@ const decodeSoyalEventPacket = (packet) => {
     logSubcode,
     logSubfunction,
     userAddress,
+    rawUserAddress,
     tagUid,
-    sourceNode,
-    readerNode,
-    controllerNodeTail,
     packetHex: buf.toString("hex").toUpperCase(),
   };
 };
 
-/** 簡易結果分類：有使用者位址視為成功刷卡；其餘 unknown／依 subcode 標失敗可後補 */
-const classifySoyalResult = (decoded) => {
-  if (!decoded) return "unknown";
-  const addr = Number(decoded.userAddress);
-  if (Number.isFinite(addr) && addr > 0) return "success";
-  return "unknown";
-};
-
 /**
- * 去重鍵：同設備＋Area／站／門＋事件秒＋使用者／卡／log（TCP 封包無 REC_INDEX）
+ * TCP 封包無 REC_INDEX，以原始位元組建立去重鍵，相容已入庫紀錄。
  */
 const buildSoyalDedupeKey = ({
   deviceId,
@@ -86,7 +83,7 @@ const buildSoyalDedupeKey = ({
   node,
   door,
   eventTime,
-  userAddress,
+  rawUserAddress,
   tagUid,
   logCode,
 }) => {
@@ -100,14 +97,16 @@ const buildSoyalDedupeKey = ({
     Number(node) || 0,
     Number(door) || 1,
     t,
-    Number(userAddress) || 0,
+    Number(rawUserAddress) || 0,
     String(tagUid || "").toLowerCase(),
     Number(logCode) || 0,
   ].join("|");
 };
 
 module.exports = {
+  NORMAL_ACCESS_CODE,
+  INVALID_CARD_CODE,
   decodeSoyalEventPacket,
-  classifySoyalResult,
+  classifySoyalEvent,
   buildSoyalDedupeKey,
 };

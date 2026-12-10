@@ -9,6 +9,8 @@ const {
   resolveAccessControlEvent,
   resolveVerifyMethodLabel,
   resolveMaskLabel,
+  resolveAlcoholConcentration,
+  formatAlcoholConcentrationDisplay,
   shouldDisplayAccessEventPicture,
 } = require("../peopleCounting/accessControlLogLabels");
 const { normalizeEmployeeNo } = require("../peopleCounting/helpers/entryExitStats");
@@ -26,6 +28,13 @@ const {
 
 function clampLimit(limit, fallback = 5000) {
   return Math.min(Math.max(Number(limit) || fallback, 1), 50000);
+}
+
+function selectWithEventTime(selectSql, timeColumn) {
+  return selectSql.replace(
+    /^\s*SELECT\s+/i,
+    `SELECT to_char(${timeColumn}::timestamptz AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS event_time_text, `,
+  );
 }
 
 function formatTs(value, format) {
@@ -84,7 +93,6 @@ async function fetchRowsAfterCursor({
   selectSql,
   timeColumn,
   idColumn = "id",
-  idResultKey = "id",
   cursorTsText,
   cursorEventId,
   limit,
@@ -94,8 +102,7 @@ async function fetchRowsAfterCursor({
   const lim = clampLimit(limit);
   const endIso = new Date().toISOString();
   const hasCursor = Boolean(cursorTsText && String(cursorTsText).trim());
-  const cursorId = Number(cursorEventId);
-  const hasEventId = Number.isFinite(cursorId) && cursorId > 0;
+  const hasEventId = /^[1-9]\d*$/.test(String(cursorEventId ?? ""));
 
   let whereSql;
   let params;
@@ -109,7 +116,7 @@ async function fetchRowsAfterCursor({
     params = [
       String(cursorTsText).trim(),
       String(cursorTsText).trim(),
-      cursorId,
+      cursorEventId,
       endIso,
       ...extraParams,
       lim,
@@ -123,20 +130,13 @@ async function fetchRowsAfterCursor({
     whereSql = `(${whereSql}) AND (${extraWhere})`;
   }
 
-  const rows = await db.query(
-    `${selectSql}
+  return db.query(
+    `${selectWithEventTime(selectSql, timeColumn)}
      WHERE ${whereSql}
      ORDER BY ${timeColumn} ASC, ${idColumn} ASC
      LIMIT ?`,
     params,
   );
-  const list = rows || [];
-  const last = list.length ? list[list.length - 1] : null;
-  return {
-    rows: list,
-    lastFetchedEventId:
-      last?.[idResultKey] != null ? Number(last[idResultKey]) : null,
-  };
 }
 
 async function fetchRowsInWindow({
@@ -148,6 +148,7 @@ async function fetchRowsInWindow({
   limit,
   extraWhere = "",
   extraParams = [],
+  query = db.query,
 }) {
   const lim = clampLimit(limit);
   let whereSql = `${timeColumn} >= ?::timestamptz AND ${timeColumn} < ?::timestamptz`;
@@ -159,15 +160,24 @@ async function fetchRowsInWindow({
   if (extraWhere) {
     whereSql = `(${whereSql}) AND (${extraWhere})`;
   }
-  params.push(lim);
-  const rows = await db.query(
-    `${selectSql}
-     WHERE ${whereSql}
-     ORDER BY ${timeColumn} ASC, ${idColumn} ASC
-     LIMIT ?`,
-    params,
-  );
-  return rows || [];
+  const all = [];
+  let cursor = null;
+  const fullWindow = limit === null;
+  const select = selectWithEventTime(selectSql, timeColumn);
+  while (true) {
+    const after = cursor ? `AND (${timeColumn}, ${idColumn}) > (?::timestamptz, ?)` : "";
+    const page = await query(
+      `${select}
+       WHERE ${whereSql} ${after}
+       ORDER BY ${timeColumn} ASC, ${idColumn} ASC
+       LIMIT ?`,
+      [...params, ...(cursor || []), lim],
+    );
+    for (const row of page) all.push(row);
+    if (!fullWindow || page.length < lim) return all;
+    const last = page.at(-1);
+    cursor = [last.event_time_text, last.id];
+  }
 }
 
 function parseIdList(raw) {
@@ -260,18 +270,12 @@ function taipeiDateKey(ts) {
   return dt.isValid ? dt.toFormat("yyyy-MM-dd") : "";
 }
 
-function eventSortKey(evt) {
-  const t = new Date(evt?.timestamp).getTime();
-  const time = Number.isFinite(t) ? t : 0;
-  const id = Number(evt?.id);
-  return { time, id: Number.isFinite(id) ? id : 0 };
-}
-
 function cmpEventSort(a, b) {
-  const ka = eventSortKey(a);
-  const kb = eventSortKey(b);
-  if (ka.time !== kb.time) return ka.time - kb.time;
-  return ka.id - kb.id;
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? -1 : 1;
+  if (a.sourceKind !== b.sourceKind) return a.sourceKind === "door" ? -1 : 1;
+  const idA = BigInt(a.id);
+  const idB = BigInt(b.id);
+  return idA < idB ? -1 : idA > idB ? 1 : 0;
 }
 
 /** 每人（工號）每日：最早一筆 + 最晚一筆（僅一筆則不重複） */
@@ -358,6 +362,7 @@ const ACCESS_CONTROL_FIELD_CATALOG = [
   { key: "direction", label: "進出方向" },
   { key: "verifyMethod", label: "驗證方式" },
   { key: "mask", label: "口罩" },
+  { key: "alcoholValue", label: "酒精數值" },
 ];
 
 const DIRECTION_LABEL = {
@@ -387,6 +392,15 @@ function mapAccessControlEventToFieldValue(evt, fieldKey, fieldConfig) {
   if (fieldKey === "direction") return formatDirectionLabel(evt.eventType);
   if (fieldKey === "verifyMethod") return evt.verifyMethod ?? "";
   if (fieldKey === "mask") return evt.mask ?? "";
+  if (fieldKey === "alcoholValue") {
+    if (evt.alcoholDisplay != null && String(evt.alcoholDisplay).trim() !== "") {
+      return String(evt.alcoholDisplay).trim();
+    }
+    return formatAlcoholConcentrationDisplay({
+      value: evt.alcoholValue,
+      unit: evt.alcoholUnit ?? null,
+    });
+  }
 
   const dt = evt.timestamp
     ? DateTime.fromJSDate(new Date(evt.timestamp)).setZone("Asia/Taipei")
@@ -434,8 +448,9 @@ function collectCameraIdsFromConfig(config) {
   return { entry, exit };
 }
 
-async function loadAccessControlDeviceContext() {
-  if (acDeviceContextCache && Date.now() - acDeviceContextCachedAt < AC_DEVICE_CACHE_MS) {
+async function loadAccessControlDeviceContext(query) {
+  const useCache = query === db.query;
+  if (useCache && acDeviceContextCache && Date.now() - acDeviceContextCachedAt < AC_DEVICE_CACHE_MS) {
     return acDeviceContextCache;
   }
 
@@ -444,7 +459,7 @@ async function loadAccessControlDeviceContext() {
   const entryCameraIds = new Set();
   const exitCameraIds = new Set();
 
-  const rows = await db.query(
+  const rows = await query(
     `SELECT system_config FROM location_systems WHERE system_type = 'people_counting'`,
     [],
   );
@@ -466,17 +481,20 @@ async function loadAccessControlDeviceContext() {
       ...exitCameraIds,
     ]),
   ];
-  const deviceIdToName = await getDeviceNameByIds(allIds);
+  const deviceIdToName = await getDeviceNameByIds(allIds, query);
 
-  acDeviceContextCache = {
+  const context = {
     entryDeviceIds,
     exitDeviceIds,
     entryCameraIds,
     exitCameraIds,
     deviceIdToName,
   };
-  acDeviceContextCachedAt = Date.now();
-  return acDeviceContextCache;
+  if (useCache) {
+    acDeviceContextCache = context;
+    acDeviceContextCachedAt = Date.now();
+  }
+  return context;
 }
 
 const ACCESS_CONTROL_EVENT_SELECT = `
@@ -555,6 +573,7 @@ function buildAccessControlEventDto(row, ctx) {
   });
   const verifyMethod = resolveVerifyMethodLabel(payload) ?? "";
   const mask = resolveMaskLabel(payload) ?? "";
+  const alcohol = resolveAlcoholConcentration(payload);
   const cardFromPayload = payload.cardNo != null ? String(payload.cardNo).trim() : "";
   const cardFromLadder =
     row.ladder_card_no != null ? String(row.ladder_card_no).trim() : "";
@@ -572,10 +591,13 @@ function buildAccessControlEventDto(row, ctx) {
     employeeId: employeeId || null,
     personName,
     unitName: row.unit_name != null ? String(row.unit_name).trim() : "",
-    timestamp: row.event_time,
+    timestamp: row.event_time_text,
     eventType,
     verifyMethod,
     mask,
+    alcoholValue: alcohol?.value ?? null,
+    alcoholUnit: alcohol?.unit ?? null,
+    alcoholDisplay: formatAlcoholConcentrationDisplay(alcohol),
     cardNo,
     deviceId: rowDeviceId,
     deviceName,
@@ -623,7 +645,7 @@ function buildFaceContrastEventDto(row, ctx) {
     employeeId: employeeId || null,
     personName,
     unitName: row.unit_name != null ? String(row.unit_name).trim() : "",
-    timestamp: row.event_time,
+    timestamp: row.event_time_text,
     eventType: resolveFaceDirection(row, ctx),
     verifyMethod: "人臉",
     cardNo: "",
@@ -633,12 +655,12 @@ function buildFaceContrastEventDto(row, ctx) {
   };
 }
 
-async function resolveGroupIdsWithChildren(groupIds) {
+async function resolveGroupIdsWithChildren(groupIds, query = db.query) {
   const ids = [...new Set(groupIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0))];
   if (ids.length === 0) return [];
 
   const placeholders = ids.map(() => "?").join(",");
-  const children = await db.query(
+  const children = await query(
     `SELECT id FROM person_groups WHERE parent_id IN (${placeholders})`,
     ids,
   );
@@ -649,8 +671,7 @@ async function resolveGroupIdsWithChildren(groupIds) {
   return [...all];
 }
 
-/** 多表合併時僅用時間下界，避免門禁／人臉 id 空間衝突 */
-function buildAccessTimeWindow({ cursorTsText, startTime, endTime }) {
+function buildAccessTimeWindow({ cursorTsText, cursorEventId, cursorSourceKind, sourceKind, startTime, endTime }) {
   const endIso =
     endTime != null
       ? new Date(endTime).toISOString()
@@ -668,6 +689,21 @@ function buildAccessTimeWindow({ cursorTsText, startTime, endTime }) {
       params: [new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), endIso],
     };
   }
+  if ((cursorSourceKind === "door" || cursorSourceKind === "face") &&
+      /^[1-9]\d*$/.test(String(cursorEventId ?? ""))) {
+    if (cursorSourceKind === sourceKind) {
+      return {
+        whereSql: "(event_time_col, e.id) > (?::timestamptz, ?) AND event_time_col <= ?::timestamptz",
+        params: [cursor, cursorEventId, endIso],
+      };
+    }
+    if (cursorSourceKind === "door") {
+      return {
+        whereSql: "event_time_col >= ?::timestamptz AND event_time_col <= ?::timestamptz",
+        params: [cursor, endIso],
+      };
+    }
+  }
   return {
     whereSql: `event_time_col > ?::timestamptz AND event_time_col <= ?::timestamptz`,
     params: [cursor, endIso],
@@ -680,65 +716,57 @@ function replaceEventTimeCol(sql, columnExpr) {
 
 async function fetchMergedAccessEvents({
   cursorTsText,
+  cursorEventId,
+  cursorSourceKind,
   startTime,
   endTime,
   limit,
   groupIds = [],
+  query = db.query,
 }) {
-  const ctx = await loadAccessControlDeviceContext();
+  const ctx = await loadAccessControlDeviceContext(query);
   const lim = clampLimit(limit);
-  const { whereSql, params } = buildAccessTimeWindow({
-    cursorTsText,
-    startTime,
-    endTime,
-  });
-
   const groupIdsAll =
-    groupIds.length > 0 ? await resolveGroupIdsWithChildren(groupIds) : [];
+    groupIds.length > 0 ? await resolveGroupIdsWithChildren(groupIds, query) : [];
   const groupSql =
     groupIdsAll.length > 0
       ? ` AND p.person_group_id IN (${groupIdsAll.map(() => "?").join(",")})`
       : "";
   const groupParams = groupIdsAll;
-  const timeWhere = `${replaceEventTimeCol(whereSql, "e.event_time")}${groupSql}`;
-
-  const [doorRows, faceRows] = await Promise.all([
-    db.query(
-      `${ACCESS_CONTROL_EVENT_SELECT}
-       WHERE e.device_id IS NOT NULL
-         AND ${timeWhere}
+  const sources = [
+    [ACCESS_CONTROL_EVENT_SELECT, "e.device_id IS NOT NULL", "door"],
+    [FACE_CONTRAST_EVENT_SELECT, "TRUE", "face"],
+  ];
+  const fullWindow = limit === null;
+  const readSource = ([selectSql, filter, sourceKind]) => {
+    if (fullWindow) {
+      return fetchRowsInWindow({
+          selectSql, timeColumn: "e.event_time", idColumn: "e.id",
+          startTime, endTime, limit, extraWhere: filter + groupSql,
+          extraParams: groupParams, query,
+      });
+    }
+    const { whereSql, params } = buildAccessTimeWindow({
+      cursorTsText, cursorEventId, cursorSourceKind, sourceKind, startTime, endTime,
+    });
+    return query(
+      `${selectWithEventTime(selectSql, "e.event_time")}
+       WHERE ${filter} AND ${replaceEventTimeCol(whereSql, "e.event_time")}${groupSql}
        ORDER BY e.event_time ASC, e.id ASC
        LIMIT ?`,
       [...params, ...groupParams, lim],
-    ),
-    db.query(
-      `${FACE_CONTRAST_EVENT_SELECT}
-       WHERE ${timeWhere}
-       ORDER BY e.event_time ASC, e.id ASC
-       LIMIT ?`,
-      [...params, ...groupParams, lim],
-    ),
-  ]);
+    );
+  };
+  const [doorRows, faceRows] = fullWindow
+    ? [await readSource(sources[0]), await readSource(sources[1])]
+    : await Promise.all(sources.map(readSource));
 
   const merged = [
     ...(doorRows || []).map((row) => buildAccessControlEventDto(row, ctx)),
     ...(faceRows || []).map((row) => buildFaceContrastEventDto(row, ctx)),
   ];
-  merged.sort((a, b) => {
-    const ta = new Date(a.timestamp).getTime();
-    const tb = new Date(b.timestamp).getTime();
-    if (ta !== tb) return ta - tb;
-    const sa = a.sourceKind === "door" ? 0 : 1;
-    const sb = b.sourceKind === "door" ? 0 : 1;
-    if (sa !== sb) return sa - sb;
-    return Number(a.id) - Number(b.id);
-  });
-  const events = merged.slice(0, lim);
-  const last = events.length ? events[events.length - 1] : null;
-  return {
-    events,
-    lastFetchedEventId: last?.id != null ? Number(last.id) : null,
-  };
+  merged.sort(cmpEventSort);
+  return fullWindow ? merged : merged.slice(0, lim);
 }
 
 const accessControlAdapter = {
@@ -762,42 +790,33 @@ const accessControlAdapter = {
   },
   getFieldByKey: getAccessControlFieldByKey,
   mapValue: mapAccessControlEventToFieldValue,
-  async fetchForSync({ cursorTsText, limit, options }) {
+  async fetchForSync({ cursorTsText, cursorEventId, cursorSourceKind, limit, options }) {
     const grain = readAccessGrain(options);
-    const result = await fetchMergedAccessEvents({ cursorTsText, limit });
+    const events = await fetchMergedAccessEvents({ cursorTsText, cursorEventId, cursorSourceKind, limit });
     if (grain !== "daily_first_last") {
       return {
-        events: result.events,
-        lastFetchedEventId: result.lastFetchedEventId,
-        cursorEvent: result.events[result.events.length - 1] ?? null,
+        events,
+        cursorEvent: events.at(-1) ?? null,
       };
     }
-    const { events, cursorEvent } = reduceDailyFirstLastForSync(
-      result.events,
-      limit,
-    );
-    return {
-      events,
-      lastFetchedEventId:
-        cursorEvent?.id != null ? Number(cursorEvent.id) : null,
-      cursorEvent,
-    };
+    return reduceDailyFirstLastForSync(events, limit);
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const groupIds = parseIdList(filter?.groupIds);
     const grain = readAccessGrain(filter);
     const lim = clampLimit(limit);
     // 考勤彙整需整段日窗再裁切（上限＝clampLimit 上界）
-    const fetchLimit = grain === "daily_first_last" ? 50000 : lim;
-    const { events: raw } = await fetchMergedAccessEvents({
+    const fetchLimit = limit === null ? null : grain === "daily_first_last" ? 50000 : lim;
+    const raw = await fetchMergedAccessEvents({
       startTime,
       endTime,
       limit: fetchLimit,
       groupIds,
+      query,
     });
     const events =
       grain === "daily_first_last" ? reduceDailyFirstLast(raw) : raw;
-    return events.slice(0, lim);
+    return limit === null ? events : events.slice(0, lim);
   },
   validateFilter(filter) {
     return {
@@ -862,7 +881,7 @@ function energyRowToEvent(row) {
     id: row.id,
     deviceId: row.device_id,
     deviceName: row.device_name ?? "",
-    timestamp: row.recorded_at,
+    timestamp: row.event_time_text,
     data: typeof row.data === "object" ? row.data : {},
   };
 }
@@ -884,6 +903,7 @@ async function fetchEnergyEvents({
   deviceIds = [],
   startTime,
   endTime,
+  query,
 }) {
   const useHourly = grain !== "raw";
   const selectSql = useHourly ? ENERGY_HOURLY_SELECT : ENERGY_SELECT;
@@ -911,11 +931,12 @@ async function fetchEnergyEvents({
       limit,
       extraWhere: hourWhere,
       extraParams: hourParams,
+      query,
     });
     return rows.map(energyRowToEvent);
   }
 
-  const { rows, lastFetchedEventId } = await fetchRowsAfterCursor({
+  const rows = await fetchRowsAfterCursor({
     selectSql,
     timeColumn,
     idColumn,
@@ -927,7 +948,6 @@ async function fetchEnergyEvents({
   });
   return {
     events: rows.map(energyRowToEvent),
-    lastFetchedEventId,
   };
 }
 
@@ -956,7 +976,7 @@ const energyAdapter = {
       limit,
     });
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const deviceIds = parseIdList(filter?.deviceIds);
     const grain = parseGrain(filter?.grain);
     return fetchEnergyEvents({
@@ -965,6 +985,7 @@ const energyAdapter = {
       startTime,
       endTime,
       limit,
+      query,
     });
   },
   validateFilter(filter) {
@@ -1026,7 +1047,7 @@ function mapOperationalValue(evt, fieldKey, fieldConfig) {
 function operationalRowToEvent(row) {
   return {
     id: row.id,
-    timestamp: row.created_at,
+    timestamp: row.event_time_text,
     source: row.source ?? "",
     eventKind: row.event_kind ?? "",
     summary: row.message ?? "",
@@ -1074,7 +1095,7 @@ const operationalAdapter = {
   getFieldByKey: getOperationalFieldByKey,
   mapValue: mapOperationalValue,
   async fetchForSync({ cursorTsText, cursorEventId, limit }) {
-    const { rows, lastFetchedEventId } = await fetchRowsAfterCursor({
+    const rows = await fetchRowsAfterCursor({
       selectSql: OPERATIONAL_SELECT,
       timeColumn: "e.created_at",
       idColumn: "e.id",
@@ -1082,9 +1103,9 @@ const operationalAdapter = {
       cursorEventId,
       limit,
     });
-    return { events: rows.map(operationalRowToEvent), lastFetchedEventId };
+    return { events: rows.map(operationalRowToEvent) };
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const { extraWhere, extraParams } = operationalBuildExtra(filter || {});
     const rows = await fetchRowsInWindow({
       selectSql: OPERATIONAL_SELECT,
@@ -1095,6 +1116,7 @@ const operationalAdapter = {
       limit,
       extraWhere,
       extraParams,
+      query,
     });
     return rows.map(operationalRowToEvent);
   },
@@ -1158,7 +1180,7 @@ function mapVehicleValue(evt, fieldKey, fieldConfig) {
 function vehicleRowToEvent(row) {
   return {
     id: row.id,
-    timestamp: row.trigger_time,
+    timestamp: row.event_time_text,
     licensePlate: row.license_plate ?? "",
     laneName: row.lane_name ?? "",
     dataSource: row.data_source ?? "",
@@ -1184,7 +1206,7 @@ const vehicleAdapter = {
   getFieldByKey: getVehicleFieldByKey,
   mapValue: mapVehicleValue,
   async fetchForSync({ cursorTsText, cursorEventId, limit }) {
-    const { rows, lastFetchedEventId } = await fetchRowsAfterCursor({
+    const rows = await fetchRowsAfterCursor({
       selectSql: VEHICLE_SELECT,
       timeColumn: "v.trigger_time",
       idColumn: "v.id",
@@ -1192,9 +1214,9 @@ const vehicleAdapter = {
       cursorEventId,
       limit,
     });
-    return { events: rows.map(vehicleRowToEvent), lastFetchedEventId };
+    return { events: rows.map(vehicleRowToEvent) };
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const locationIds = parseIdList(filter?.locationIds);
     const extraWhere = locationIds.length
       ? `v.location_id IN (${locationIds.map(() => "?").join(",")})`
@@ -1208,6 +1230,7 @@ const vehicleAdapter = {
       limit,
       extraWhere,
       extraParams: locationIds,
+      query,
     });
     return rows.map(vehicleRowToEvent);
   },
@@ -1273,7 +1296,7 @@ function alertsRowToEvent(row) {
     alertId: row.id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    timestamp: row.updated_at || row.created_at,
+    timestamp: row.event_time_text,
     status: row.status ?? "",
     source: row.source ?? "",
     severity: row.severity ?? "",
@@ -1317,16 +1340,16 @@ const alertsAdapter = {
   getFieldByKey: getAlertsFieldByKey,
   mapValue: mapAlertsValue,
   async fetchForSync({ cursorTsText, cursorEventId, limit }) {
-    const { rows, lastFetchedEventId } = await fetchRowsAfterCursor({
+    const rows = await fetchRowsAfterCursor({
       selectSql: ALERTS_SELECT,
       timeColumn: "a.updated_at",
       cursorTsText,
       cursorEventId,
       limit,
     });
-    return { events: rows.map(alertsRowToEvent), lastFetchedEventId };
+    return { events: rows.map(alertsRowToEvent) };
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const { extraWhere, extraParams } = alertsBuildExtra(filter || {});
     const rows = await fetchRowsInWindow({
       selectSql: ALERTS_SELECT,
@@ -1336,6 +1359,7 @@ const alertsAdapter = {
       limit,
       extraWhere,
       extraParams,
+      query,
     });
     return rows.map(alertsRowToEvent);
   },
@@ -1397,7 +1421,7 @@ function environmentRowToEvent(row) {
     locationId: row.location_id,
     zoneName: row.zone_name ?? "",
     locationName: row.location_name ?? "",
-    timestamp: row.recorded_at,
+    timestamp: row.event_time_text,
     data: typeof row.data === "object" ? row.data : {},
   };
 }
@@ -1410,6 +1434,7 @@ async function fetchEnvironmentEvents({
   locationIds = [],
   startTime,
   endTime,
+  query,
 }) {
   const useHourly = grain !== "raw";
   const selectSql = useHourly ? ENVIRONMENT_HOURLY_SELECT : ENVIRONMENT_SELECT;
@@ -1436,11 +1461,12 @@ async function fetchEnvironmentEvents({
       limit,
       extraWhere: hourWhere,
       extraParams: locParams,
+      query,
     });
     return rows.map(environmentRowToEvent);
   }
 
-  const { rows, lastFetchedEventId } = await fetchRowsAfterCursor({
+  const rows = await fetchRowsAfterCursor({
     selectSql,
     timeColumn,
     idColumn,
@@ -1452,7 +1478,6 @@ async function fetchEnvironmentEvents({
   });
   return {
     events: rows.map(environmentRowToEvent),
-    lastFetchedEventId,
   };
 }
 
@@ -1481,7 +1506,7 @@ const environmentAdapter = {
       limit,
     });
   },
-  async fetchForExport({ filter, startTime, endTime, limit }) {
+  async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const locationIds = parseIdList(filter?.locationIds);
     const grain = parseGrain(filter?.grain);
     return fetchEnvironmentEvents({
@@ -1490,6 +1515,7 @@ const environmentAdapter = {
       startTime,
       endTime,
       limit,
+      query,
     });
   },
   validateFilter(filter) {

@@ -526,7 +526,7 @@ async function checkAndBroadcastConnectivity({ type_code } = {}) {
   const updates = [];
   for (const r of checks) {
     const deviceId = Number(r?.deviceId);
-    if (!Number.isFinite(deviceId)) continue;
+    if (!Number.isFinite(deviceId) || r.code === C.MODBUS_BUSY) continue;
 
     const prev = statusByDeviceId.get(deviceId);
     const prevStatus = normalizeStatus(prev?.status);
@@ -633,7 +633,7 @@ async function checkAndBroadcastConnectivityByDeviceIds(deviceIds = []) {
   const updates = [];
   for (const r of checks) {
     const deviceId = Number(r?.deviceId);
-    if (!Number.isFinite(deviceId)) continue;
+    if (!Number.isFinite(deviceId) || r.code === C.MODBUS_BUSY) continue;
 
     const prev = statusByDeviceId.get(deviceId);
     const prevStatus = normalizeStatus(prev?.status);

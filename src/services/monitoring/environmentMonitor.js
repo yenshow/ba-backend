@@ -73,6 +73,7 @@ async function readValuesByRegisterType(enabledValues, deviceConfig) {
       }
       modbusData = first.data;
     } catch (err) {
+      if (err.code === C.MODBUS_BUSY) throw err;
       logger.warn(`environmentMonitor: 讀取 ${registerType} 失敗`, {
         error: err.message,
         minAddress,
@@ -419,6 +420,7 @@ async function checkEnvironmentLocations() {
           success: true,
         };
       } catch (error) {
+        if (error.code === C.MODBUS_BUSY) return { deferred: true };
         // 讀取失敗，記錄錯誤（不檢查閾值）（批次模式：跳過即時推送）
         // 使用 location_systems.id 作為 source_id
         const errorMessage = error.message || "無法讀取感測器資料";
@@ -468,6 +470,7 @@ async function checkEnvironmentLocations() {
     // 計數：每個 (location, device) 的成敗
     results.forEach((result, index) => {
       if (result.status === "fulfilled") {
+        if (result.value.deferred) return;
         if (result.value.success) successCount++;
         else {
           failCount++;
@@ -503,11 +506,16 @@ async function checkEnvironmentLocations() {
 
     // 依 system_id 彙總：該地點只要有一台設備成功即視為 online
     const systemSuccess = new Map();
+    const deferredSystems = new Set();
     results.forEach((result, index) => {
       if (result.status !== "fulfilled") return;
       const loc = locations[index];
       if (!loc) return;
       const sid = loc.system_id;
+      if (result.value.deferred) {
+        deferredSystems.add(sid);
+        return;
+      }
       const ok = result.value.success;
       if (!systemSuccess.has(sid)) systemSuccess.set(sid, false);
       if (ok) systemSuccess.set(sid, true);
@@ -515,6 +523,7 @@ async function checkEnvironmentLocations() {
 
     const statusUpdates = [];
     systemSuccess.forEach((anySuccess, systemId) => {
+      if (!anySuccess && deferredSystems.has(systemId)) return;
       const currentStatus = anySuccess ? "online" : "offline";
       const key = `environment:${systemId}`;
       const lastStatus = lastDeviceStatus.get(key);

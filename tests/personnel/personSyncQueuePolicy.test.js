@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { setImmediate: flush } = require("node:timers/promises");
 
+const db = require("../../src/database/db");
 const store = require("../../src/services/personnel/personSyncJobStore");
 const jobs = require("../../src/services/personnel/personSyncJobService");
 const elevatorJobs = require("../../src/services/elevator/elevatorFloorSyncJobService");
@@ -42,33 +43,22 @@ test("progressTouchesLocation matches grant／revoke／current／touch", () => {
   );
 });
 
-test("startSyncLocationJob reuses in-flight job for same location", async (t) => {
-  t.mock.method(store, "findRunningJobByTypeAndLocation", async (type, locId) => {
-    assert.equal(type, "sync_location");
-    assert.equal(locId, 12);
-    return "syncloc_existing";
+for (const [type, locationId, start] of [
+  ["sync_location", 12, () => jobs.startSyncLocationJob(12)],
+  ["elevator_sync_location", 8, () => elevatorJobs.startLocationSyncJob(8, 1)],
+]) {
+  test(`${type} reuses the job selected inside the location transaction`, async (t) => {
+    const query = t.mock.fn(async (sql, params) => {
+      if (sql.includes("pg_advisory_xact_lock")) return [];
+      assert.match(sql, /SELECT job_id/);
+      assert.deepEqual(params, [type, locationId]);
+      return [{ job_id: "existing_job" }];
+    });
+    t.mock.method(db, "transaction", async (callback) => callback(query));
+    assert.deepEqual(await start(), { jobId: "existing_job", reused: true });
+    assert.equal(query.mock.callCount(), 2);
   });
-  const create = t.mock.method(store, "createJob", async () => {
-    throw new Error("should not create");
-  });
-  const out = await jobs.startSyncLocationJob(12);
-  assert.deepEqual(out, { jobId: "syncloc_existing", reused: true });
-  assert.equal(create.mock.callCount(), 0);
-});
-
-test("elevator startLocationSyncJob reuses in-flight job for same location", async (t) => {
-  t.mock.method(store, "findRunningJobByTypeAndLocation", async (type, locId) => {
-    assert.equal(type, "elevator_sync_location");
-    assert.equal(locId, 8);
-    return "elevator_sync_existing";
-  });
-  const create = t.mock.method(store, "createJob", async () => {
-    throw new Error("should not create");
-  });
-  const out = await elevatorJobs.startLocationSyncJob(8, 1);
-  assert.deepEqual(out, { jobId: "elevator_sync_existing", reused: true });
-  assert.equal(create.mock.callCount(), 0);
-});
+}
 
 test("waitForConflictingPersonSyncJobs times out with 409 when person_sync touches location", async (t) => {
   const db = require("../../src/database/db");
@@ -107,8 +97,7 @@ test("waitForConflictingLocationJobs times out with 409", async (t) => {
 
 test("sync_location worker waits for conflicting person_sync before syncLocation", async (t) => {
   let waited = false;
-  t.mock.method(store, "findRunningJobByTypeAndLocation", async () => null);
-  t.mock.method(store, "createJob", async () => ({}));
+  t.mock.method(store, "createOrReuseLocationScopedJob", async ({ jobId }) => ({ jobId, reused: false }));
   t.mock.method(store, "updateJob", async () => ({}));
   t.mock.method(store, "replaceWarnings", async () => {});
   t.mock.method(conflictWait, "waitForConflictingPersonSyncJobs", async (locId) => {

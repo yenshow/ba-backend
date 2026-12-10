@@ -16,6 +16,8 @@ const {
   resolveAccessStrangerDisplay,
   resolveVerifyMethodLabel,
   resolveMaskLabel,
+  resolveAlcoholConcentration,
+  formatAlcoholConcentrationDisplay,
   shouldDisplayAccessEventPicture,
 } = require("../peopleCounting/accessControlLogLabels");
 
@@ -210,6 +212,10 @@ function buildDetailSection(rows) {
         姓名: dash(r.personName),
         方式: dash(r.verifyMethod),
         口罩: r.mask != null ? String(r.mask).trim() : "",
+        酒精數值:
+          r.alcoholDisplay != null && String(r.alcoholDisplay).trim() !== ""
+            ? String(r.alcoholDisplay).trim()
+            : "",
         準確度: formatSimilarity(r.similarity),
         事件: dash(r.eventLabel),
         時間: formatDateTimeZhTW(r.eventTime),
@@ -288,6 +294,7 @@ function transformPeopleCountingToReportFormat(
       doorName,
       verifyMethod: "",
       mask: "",
+      alcoholDisplay: "",
       similarity: null,
       eventLabel: eventLabelFromDirection(dir),
       direction: dir === "entry" || dir === "exit" ? dir : null,
@@ -377,6 +384,9 @@ function transformIsapiAccessEventsToReportFormat(rows, ctx = {}) {
       doorName: loc?.deviceName || r.device_ip || "",
       verifyMethod: resolveVerifyMethodLabel(payload) || "",
       mask: resolveMaskLabel(payload) || "",
+      alcoholDisplay: formatAlcoholConcentrationDisplay(
+        resolveAlcoholConcentration(payload),
+      ),
       similarity: null,
       eventLabel: stranger.eventLabel,
       direction:
@@ -465,6 +475,7 @@ function transformIsapiFaceContrastEventsToReportFormat(rows, ctx = {}) {
       doorName: loc?.deviceName || r.device_ip || "",
       verifyMethod: "人臉",
       mask: "",
+      alcoholDisplay: "",
       similarity,
       eventLabel,
       direction:
@@ -499,6 +510,7 @@ function transformIsapiPeopleCountingToReportFormat(rows, reportOpts = {}) {
       doorName: r.device_ip || "",
       verifyMethod: "",
       mask: "",
+      alcoholDisplay: "",
       similarity: null,
       personKey: null,
       picturePath: "",

@@ -8,7 +8,7 @@
  *   npm run test:video-intercom-voip-write -- --to 1001 --verify-sip --password <pwd>
  *
  * 需先：npm run sdk:build
- * 詳見：docs/40-systems/video-intercom-main-station.md
+ * 詳見：docs/50-validation/video-intercom-main-station.md
  */
 
 /* eslint-disable no-console */

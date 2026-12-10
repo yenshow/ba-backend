@@ -12,6 +12,8 @@ const {
   resolveVerifyMethodKey,
   normalizeMaskKey,
   resolveMaskLabel,
+  resolveAlcoholConcentration,
+  formatAlcoholConcentrationDisplay,
 } = require("../../src/services/peopleCounting/accessControlLogLabels");
 const {
   toAcsEventPayload,
@@ -137,5 +139,67 @@ const catchupUnknown = toAcsEventPayload({
 });
 assert.equal(catchupUnknown.mask, "unknown");
 assert.equal(resolveMaskLabel(catchupUnknown), null);
+
+assert.equal(resolveAlcoholConcentration({}), null);
+assert.equal(
+  resolveAlcoholConcentration({ alcoholDetectionInfo: { result: "normal" } }),
+  null,
+);
+const alcoholOk = resolveAlcoholConcentration({
+  alcoholDetectionInfo: {
+    result: "drinking",
+    concentrationInfo: {
+      concentrationUnitType: "mg/L",
+      concentrationValue: 12,
+    },
+  },
+});
+assert.deepEqual(alcoholOk, { value: 12, unit: "mg/L" });
+assert.equal(formatAlcoholConcentrationDisplay(alcoholOk), "12 mg/L");
+const alcoholNoUnit = resolveAlcoholConcentration({
+  alcoholDetectionInfo: {
+    concentrationInfo: {
+      concentrationUnitType: "unknown",
+      concentrationValue: "3.5",
+    },
+  },
+});
+assert.deepEqual(alcoholNoUnit, { value: 3.5, unit: null });
+assert.equal(formatAlcoholConcentrationDisplay(alcoholNoUnit), "3.5");
+assert.equal(
+  resolveAlcoholConcentration({
+    alcoholDetectionInfo: {
+      concentrationInfo: { concentrationValue: "x" },
+    },
+  }),
+  null,
+);
+
+const catchupAlcohol = toAcsEventPayload({
+  major: 5,
+  minor: 2078,
+  employeeNoString: "B0119",
+  name: "測試",
+  serialNo: 100,
+  alcoholDetectionInfo: {
+    result: "drinking",
+    concentrationInfo: {
+      concentrationUnitType: "mg/100ml",
+      concentrationValue: 20,
+    },
+  },
+});
+assert.equal(catchupAlcohol.subEventType, 2078);
+assert.deepEqual(catchupAlcohol.alcoholDetectionInfo, {
+  result: "drinking",
+  concentrationInfo: {
+    concentrationUnitType: "mg/100ml",
+    concentrationValue: 20,
+  },
+});
+assert.deepEqual(resolveAlcoholConcentration(catchupAlcohol), {
+  value: 20,
+  unit: "mg/100ml",
+});
 
 console.log("parseAccessControllerEvent.test.js ok");

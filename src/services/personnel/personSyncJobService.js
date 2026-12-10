@@ -8,6 +8,8 @@ const {
   buildIsapiValidPayloadFromPlatformValidity,
 } = require("../accessControl/accessControlHelpers");
 const personnelService = require("./personnelService");
+const { isPeopleCountingSoyalRosterConfig } = require("./locationMemberService");
+const { toApiSoyalBindings } = require("../accessControl/soyal/soyalMappingUtils");
 const logger = require("../../utils/logger").createLogger("PersonSyncService");
 const personDeviceSyncStateService = require("./personDeviceSyncStateService");
 const { normalizePersistedStatus, API: SYNC_STATUS } = require("./syncStatusCodes");
@@ -217,14 +219,17 @@ function createAllLocationsItemReporter(rootJob, locationId) {
 /**
  * 取得地點可同步設備（people_counting 門禁／攝影機，或 roll_call 簽到門禁機）
  */
-async function getPeopleCountingDevicesForLocation(locationId) {
+async function getPeopleCountingDevicesForLocation(locationId, { allowSoyal = false } = {}) {
   const pcRows = await db.query(
     "SELECT system_config FROM active_location_systems WHERE location_id = ? AND system_type = 'people_counting' LIMIT 1",
     [locationId],
   );
+  let soyalDeviceId = null;
   if (pcRows && pcRows.length > 0) {
     const config = pcRows[0].system_config;
     const raw = typeof config === "string" ? JSON.parse(config) : config || {};
+    const isSoyal = isPeopleCountingSoyalRosterConfig(raw);
+    if (allowSoyal && isSoyal) soyalDeviceId = toApiSoyalBindings(raw).entrySoyalDeviceId;
     const entryDeviceIds = normalizePositiveIntIds(raw.entry_device_ids);
     const exitDeviceIds = normalizePositiveIntIds(raw.exit_device_ids);
     const {
@@ -241,11 +246,11 @@ async function getPeopleCountingDevicesForLocation(locationId) {
       const n = Number(raw.camera_channel_id);
       return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 1;
     })();
-    if (
+    if (!isSoyal && (
       entryDeviceIds.length > 0 ||
       exitDeviceIds.length > 0 ||
       cameraDeviceIds.length > 0
-    ) {
+    )) {
       return {
         entryDeviceIds,
         exitDeviceIds,
@@ -259,17 +264,18 @@ async function getPeopleCountingDevicesForLocation(locationId) {
     "SELECT system_config FROM active_location_systems WHERE location_id = ? AND system_type = 'roll_call' LIMIT 1",
     [locationId],
   );
-  if (!rcRows || rcRows.length === 0) return null;
+  if (!rcRows || rcRows.length === 0) return soyalDeviceId ? { soyalDeviceId } : null;
   const rcConfig = rcRows[0].system_config;
   const rcRaw =
     typeof rcConfig === "string" ? JSON.parse(rcConfig) : rcConfig || {};
   const deviceIds = normalizePositiveIntIds(rcRaw.device_ids);
-  if (deviceIds.length === 0) return null;
+  if (deviceIds.length === 0) return soyalDeviceId ? { soyalDeviceId } : null;
   return {
     entryDeviceIds: deviceIds,
     exitDeviceIds: [],
     cameraDeviceIds: [],
     cameraChannelId: 1,
+    soyalDeviceId,
   };
 }
 
@@ -320,14 +326,23 @@ async function getSyncableLocations() {
  * 對單一地點執行同步：目標名單為來源；門禁走 UserInfo 四步、攝影機走 FDLib 臉庫
  * @returns {{ warnings: Array<{ type: string, employeeNo?: string, deviceId?: number, message: string }> }}
  */
-async function syncLocation(locationId, reporter = null) {
+async function syncLocation(locationId, reporter = null, options = {}) {
   const warnings = [];
-  const devs = await getPeopleCountingDevicesForLocation(locationId);
+  const devs = await getPeopleCountingDevicesForLocation(locationId, options);
   if (!devs) {
     throwApiError(
       C.PERSONNEL_SYNC_JOB_VALIDATION_FAILED,
-      "該地點未設定門禁設備或人流攝影機",
+      "該地點沒有可同步的門禁設備或人流攝影機",
     );
+  }
+
+  if (devs.soyalDeviceId) {
+    const { pushEmployeeCardsForLocation } = require("../accessControl/soyal/soyalCardPushService");
+    const result = await pushEmployeeCardsForLocation(locationId, options);
+    warnings.push(...result.warnings);
+    if (!devs.entryDeviceIds?.length && !devs.exitDeviceIds?.length && !devs.cameraDeviceIds?.length) {
+      return result;
+    }
   }
 
   const persons =
@@ -430,7 +445,7 @@ async function startPersistedSyncJob(params, run) {
   return { jobId };
 }
 
-async function startSyncLocationJob(locationId) {
+async function startSyncLocationJob(locationId, options = {}) {
   const locId = Number(locationId);
   const jobId = `syncloc_${Date.now()}_${Math.random().toString(16).slice(2)}`;
 
@@ -476,7 +491,7 @@ async function startSyncLocationJob(locationId) {
         job._flushProgress?.(true);
       }
       const reporter = createLocationJobReporter(job, job.locationId);
-      const result = await syncLocation(job.locationId, reporter);
+      const result = await syncLocation(job.locationId, reporter, options);
 
       return { result, warnings: result.warnings };
     } finally {
@@ -867,7 +882,7 @@ async function getSyncCandidatesForLocation(locationId) {
   const rows =
     await personnelService.getPersonsWithAccessByLocationId(locationId);
   const list = Array.isArray(rows) ? rows : [];
-  const devs = await getPeopleCountingDevicesForLocation(locationId);
+  const devs = await getPeopleCountingDevicesForLocation(locationId, { allowSoyal: true });
   const accessDeviceIds = devs
     ? [
         ...new Set([
@@ -877,6 +892,17 @@ async function getSyncCandidatesForLocation(locationId) {
       ]
     : [];
   const cameraDeviceIds = devs ? [...(devs.cameraDeviceIds || [])] : [];
+
+  if (devs?.soyalDeviceId) {
+    const { buildSoyalSyncCandidates } = require("../accessControl/soyal/soyalCardPushService");
+    const soyal = await buildSoyalSyncCandidates(list, devs.soyalDeviceId);
+    if (accessDeviceIds.length === 0) return soyal;
+
+    // 同地點若也有時段簽到設備，簽到門禁保留各自的憑證狀態。
+    const soyalCardByEmployeeNo = new Map(soyal.map((row) => [row.employee_no, row.last_sync.card]));
+    const access = await buildAccessSyncFieldsForPersons(list, accessDeviceIds);
+    return access.map((row) => ({ ...row, soyal_card: soyalCardByEmployeeNo.get(row.employee_no) }));
+  }
 
   // 僅攝影機：沿用 face 彙總，其餘步驟固定 no_data（避免 UserInfo 誤判需同步）
   if (accessDeviceIds.length === 0 && cameraDeviceIds.length > 0) {

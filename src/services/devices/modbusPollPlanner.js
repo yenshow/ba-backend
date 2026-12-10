@@ -7,7 +7,7 @@
 const db = require("../../database/db");
 const logger = require("../../utils/logger");
 const modbusBatchService = require("./modbusBatchService");
-const { runWithPriority } = require("./modbusGlobalLimiter");
+const { runWithPriority, isModbusBusy } = require("./modbusGlobalLimiter");
 const bitStore = require("./modbusBitStore");
 const { resolveIoModules } = require("./modbusIoModules");
 const { parseConfig, isHcnetSdkController } = require("../../utils/deviceHelpers");
@@ -129,10 +129,15 @@ async function pollControllers({
         }
       }
 
-      const results =
-        requests.length > 0
-          ? await runWithPriority(() => modbusBatchService.batchRead(requests))
-          : [];
+      let results = [];
+      if (requests.length > 0) {
+        try {
+          results = await runWithPriority(() => modbusBatchService.batchRead(requests));
+        } catch (error) {
+          if (isModbusBusy(error)) return;
+          throw error;
+        }
+      }
       const readAt = Date.now();
 
       /** moduleId -> { ok: boolean, lastError: string|null } */

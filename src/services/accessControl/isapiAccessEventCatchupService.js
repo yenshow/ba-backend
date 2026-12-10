@@ -6,11 +6,13 @@
 const logger = require("../../utils/logger").createLogger(
   "ISAPI Access Catchup",
 );
+const db = require("../../database/db");
 const accessControlService = require("./accessControlService");
 const {
   shouldQueueAccessEventPicture,
 } = require("../peopleCounting/accessControlLogLabels");
 const {
+  ACS_EVENT_INCOMPLETE,
   fetchAcsEvents,
   toAcsEventPayload,
   getMaxStoredSerialNo,
@@ -28,15 +30,11 @@ const {
 } = require("./isapiAccessEventPersistence");
 
 const PAGE_SIZE = 30;
-const MAX_PAGES = 10;
-const MAX_CATCHUP_SPAN = PAGE_SIZE * MAX_PAGES;
+const MAX_CATCHUP_SPAN = 300;
 /** 單次最多查五批（合計約 1500 序號） */
 const MAX_CATCHUP_ROUNDS = 5;
 /** 跨設備補收同時執行上限（即時寫入不走此閘） */
 const CATCHUP_MAX_CONCURRENT = 4;
-/** @type {Map<number, number|null>} 補收游標。訂閱前從 DB 初始化，live 寫入不推進。 */
-const serialWatermark = new Map();
-
 /** @type {Map<number, {hintSerialNo: number|null, heartbeat: boolean, timer: ReturnType<typeof setTimeout>|null}>} */
 const pendingCatchups = new Map();
 
@@ -47,10 +45,22 @@ const catchupWaitQueue = [];
 async function primeAccessEventCatchup(deviceId) {
   const id = Number(deviceId);
   if (!Number.isFinite(id) || id <= 0) return null;
-  if (serialWatermark.has(id)) return serialWatermark.get(id) ?? null;
-  const fromDb = await getMaxStoredSerialNo(id);
-  serialWatermark.set(id, fromDb);
-  return fromDb;
+  const selectCursor = () => db.query(
+    "SELECT serial_no FROM isapi_access_catchup_cursors WHERE device_id = ?",
+    [id],
+  );
+  let [cursor] = await selectCursor();
+  if (!cursor) {
+    const latestStored = await getMaxStoredSerialNo(id);
+    const seed = latestStored == null ? null : Math.max(-1, latestStored - MAX_CATCHUP_SPAN);
+    const inserted = await db.query(
+      `INSERT INTO isapi_access_catchup_cursors (device_id, serial_no) VALUES (?, ?)
+       ON CONFLICT (device_id) DO NOTHING RETURNING serial_no`,
+      [id, seed],
+    );
+    [cursor] = inserted.length > 0 ? inserted : await selectCursor();
+  }
+  return cursor?.serial_no == null ? null : Number(cursor.serial_no);
 }
 
 /**
@@ -70,11 +80,13 @@ async function fetchBySerial(client, { beginSerialNo, endSerialNo }) {
     beginSerialNo,
     endSerialNo,
     pageSize: PAGE_SIZE,
-    maxPages: MAX_PAGES,
+    maxPages: endSerialNo - beginSerialNo + 2,
+    requireComplete: true,
   };
   try {
     return await fetchAcsEvents(client, base);
   } catch (error) {
+    if (error.code === ACS_EVENT_INCOMPLETE) throw error;
     const placeholder = protocolPlaceholderTimes();
     logger.warn("AcsEvent 序號查詢失敗，改送協議佔位時間重試", {
       beginSerialNo,
@@ -184,7 +196,12 @@ async function runCatchup({ deviceId, deviceIp, hintSerialNo, heartbeat }) {
 
     // 有 hint 時已知設備走到該序號，空窗也可往後找；heartbeat 不跨過未出現的尾端。
     const scannedThrough = hintSerialNo != null ? endSerialNo : span.maxSerialInBatch;
-    if (scannedThrough != null) serialWatermark.set(deviceId, scannedThrough);
+    if (scannedThrough != null) {
+      await db.query(
+        "UPDATE isapi_access_catchup_cursors SET serial_no = ? WHERE device_id = ?",
+        [scannedThrough, deviceId],
+      );
+    }
     if (scannedThrough !== endSerialNo) break;
     beginSerialNo = endSerialNo + 1;
   }

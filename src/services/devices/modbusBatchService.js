@@ -177,6 +177,7 @@ async function readDeviceSerial(deviceGroup) {
           };
         });
       } catch (e) {
+        if (e?.code === C.MODBUS_BUSY) throw e;
         const msg = e?.message || String(e);
         range.members.forEach((m) => {
           deviceGroup.results[m.idx] = { ok: false, error: msg, meta: m.meta };
@@ -244,11 +245,21 @@ async function batchRead(requests) {
    * 同設備所有 registerType／ranges 串列（避免同閘道並行 FC 互擠逾時）。
    * 跨設備最多 STANDARD_CONCURRENCY 並行。
    */
+  let busyError;
   await mapWithConcurrency(
     [...devices.values()],
-    (deviceGroup) => readDeviceSerial(deviceGroup),
+    async (deviceGroup) => {
+      if (busyError) return;
+      try {
+        await readDeviceSerial(deviceGroup);
+      } catch (error) {
+        if (error?.code !== C.MODBUS_BUSY) throw error;
+        busyError = error;
+      }
+    },
     { concurrency: STANDARD_CONCURRENCY },
   );
+  if (busyError) throw busyError;
 
   for (let i = 0; i < results.length; i++) {
     if (!results[i]) results[i] = { ok: false, error: "未知錯誤", meta: reqList[i]?.meta };

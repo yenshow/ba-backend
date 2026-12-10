@@ -3,6 +3,11 @@
  */
 
 const db = require("../../../database/db");
+const {
+  NORMAL_ACCESS_CODE,
+  classifySoyalEvent,
+} = require("../../accessControl/soyal/soyalEventDecode");
+const { resolveDoorEventDisplay } = require("../accessControlLogLabels");
 const personnelService = require("../../personnel/personnelService");
 const { getDeviceNameByIds } = require("../../../utils/deviceHelpers");
 const {
@@ -25,18 +30,18 @@ const {
 } = require("../peopleCountingConfig");
 const { groupPersonsByPersonGroup } = require("../../../utils/personGroupUtils");
 
-function soyalLogDirection(log) {
-  return log.eventType === "entry" || log.eventType === "exit"
-    ? log.eventType
-    : null;
+function getSoyalEmployeeId(row, payloadEmployeeNo) {
+  return normalizeEmployeeNo(row.employee_no) || normalizeEmployeeNo(payloadEmployeeNo) || null;
 }
 
-function statsFromSoyalLogs(logs) {
-  return computeTransitionStats(logs || [], {
-    getKey: (log) => log.employeeId,
-    getDirection: soyalLogDirection,
-    getTime: (log) => log.timestamp,
-  });
+const transitionFields = {
+  getKey: (event) => event.employeeId,
+  getDirection: (event) => event.direction,
+  getTime: (event) => event.timestamp,
+};
+
+function statsFromSoyalEvents(events) {
+  return computeTransitionStats(events, transitionFields);
 }
 
 function resolvePhotoUrl(person) {
@@ -47,30 +52,15 @@ function resolvePhotoUrl(person) {
 
 function mapSoyalRowToLog(row, idToDeviceName) {
   const payload = typeof row.payload === "object" && row.payload ? row.payload : {};
-  const result = String(row.result || "").trim();
-  let eventType = "failed";
-  let eventLabel = "失敗";
-  if (result === "success") {
-    if (row.direction === "exit" || row.direction === "entry") {
-      eventType = row.direction;
-      eventLabel = eventType === "exit" ? "離開" : "進入";
-    } else {
-      // 成功刷卡但未對到地點門點：入 logs，不灌進／出場統計
-      eventType = "failed";
-      eventLabel = "通過（未對應門點）";
-    }
-  } else if (result === "unknown") {
-    eventType = "failed";
-    eventLabel = "未知";
-  }
+  const { eventType, eventLabel } = resolveDoorEventDisplay(
+    classifySoyalEvent(row.log_code),
+    row.direction,
+  );
 
-  const employeeId =
-    (row.employee_no != null && String(row.employee_no).trim()) ||
-    (payload.employeeNoString != null && String(payload.employeeNoString).trim()) ||
-    null;
+  const employeeId = getSoyalEmployeeId(row, payload.employeeNoString);
   const personName =
     (payload.personName != null && String(payload.personName).trim()) ||
-    (employeeId ? "" : "—");
+    employeeId || "—";
   const deviceId =
     row.device_id != null && Number.isFinite(Number(row.device_id))
       ? Number(row.device_id)
@@ -79,7 +69,7 @@ function mapSoyalRowToLog(row, idToDeviceName) {
   return {
     id: `soyal-${row.id}`,
     personId: row.person_id != null ? Number(row.person_id) : null,
-    personName: personName || (employeeId ? employeeId : "—"),
+    personName,
     unitId: null,
     unitName: "",
     employeeId,
@@ -87,6 +77,8 @@ function mapSoyalRowToLog(row, idToDeviceName) {
     eventLabel,
     verifyMethod: payload.verifyMethod || "卡片",
     mask: null,
+    alcoholValue: null,
+    alcoholUnit: null,
     timestamp: row.event_time,
     deviceScreenshotUrl: "",
     deviceName:
@@ -112,7 +104,6 @@ async function getSoyalSiteLogs(options = {}) {
   );
   const offsetNum = Math.max(Number(options.offset) || 0, 0);
   const rangeParams = [locationId, start.toISOString(), end.toISOString()];
-
   const [countRows, rows] = await Promise.all([
     db.query(
       `SELECT COUNT(*)::int AS cnt
@@ -122,8 +113,8 @@ async function getSoyalSiteLogs(options = {}) {
       rangeParams,
     ),
     db.query(
-      `SELECT id, device_id, device_ip, location_id, direction, event_time,
-              result, person_id, employee_no, payload
+      `SELECT id, device_id, device_ip, direction, event_time,
+              log_code, person_id, employee_no, payload
        FROM soyal_access_events
        WHERE location_id = ?
          AND event_time >= ? AND event_time <= ?
@@ -145,7 +136,7 @@ async function getSoyalSiteLogs(options = {}) {
   const employeeNos = [
     ...new Set(
       (rows || [])
-        .map((r) => (r.employee_no != null ? String(r.employee_no).trim() : ""))
+        .map((r) => normalizeEmployeeNo(r.employee_no))
         .filter(Boolean),
     ),
   ];
@@ -160,7 +151,7 @@ async function getSoyalSiteLogs(options = {}) {
       employeeNos,
     );
     for (const r of personRows || []) {
-      const no = r.employee_no != null ? String(r.employee_no).trim() : "";
+      const no = normalizeEmployeeNo(r.employee_no);
       if (!no) continue;
       personByEmployeeNo.set(no, {
         personId: r.id,
@@ -174,7 +165,7 @@ async function getSoyalSiteLogs(options = {}) {
   const logs = (rows || []).map((row) => {
     const log = mapSoyalRowToLog(row, idToDeviceName);
     const info = log.employeeId
-      ? personByEmployeeNo.get(String(log.employeeId).trim())
+      ? personByEmployeeNo.get(log.employeeId)
       : null;
     if (info) {
       log.personId = info.personId;
@@ -188,45 +179,41 @@ async function getSoyalSiteLogs(options = {}) {
   return { logs, total: Number(countRows?.[0]?.cnt) || 0 };
 }
 
-async function getTodaySiteLogs(config, options = {}) {
-  const locationId = Number(config.locationId);
+async function getTodayTransitions(locationId, statsResetAt) {
   if (!Number.isFinite(locationId) || locationId <= 0) return [];
-  const { start, end } = resolvePeopleCountingStatsTimeRange(
-    { startTime: options.startTime, endTime: options.endTime },
-    config.statsResetAt,
+  const { start, end } = resolvePeopleCountingStatsTimeRange({}, statsResetAt);
+  const rows = await db.query(
+    `SELECT direction, event_time, employee_no, payload->>'employeeNoString' AS payload_employee_no
+     FROM soyal_access_events
+     WHERE location_id = ? AND event_time >= ? AND event_time <= ?
+       AND log_code = ? AND direction IN ('entry', 'exit')
+     ORDER BY event_time DESC
+     LIMIT ?`,
+    [locationId, start.toISOString(), end.toISOString(), NORMAL_ACCESS_CODE, ENTRY_EXIT_MAX_RECORDS],
   );
-  const { logs } = await getSoyalSiteLogs({
-    locationId,
-    startTime: start.toISOString(),
-    endTime: end.toISOString(),
-    limit: options.limit ?? ENTRY_EXIT_MAX_RECORDS,
-    offset: options.offset ?? 0,
-  });
-  return logs;
+  return rows.map((row) => ({
+    employeeId: getSoyalEmployeeId(row, row.payload_employee_no),
+    direction: row.direction,
+    timestamp: row.event_time,
+  }));
 }
 
 async function getSiteData(siteId, config) {
   const locationId = Number(siteId);
-  const logs = await getTodaySiteLogs({ ...config, locationId }, {});
-  const stats = statsFromSoyalLogs(logs);
+  const logs = await getTodayTransitions(locationId, config?.statsResetAt);
+  const stats = statsFromSoyalEvents(logs);
   const persons =
     await personnelService.getPersonsWithAccessByLocationId(locationId);
   const grouped = groupPersonsByPersonGroup(persons || []);
   const logsByEmployee = groupEventsByKey(logs, (l) => l.employeeId);
-  const units = grouped.map((g) => {
-    const unitLogs = collectUnitLogs(
-      g.persons,
-      logsByEmployee,
-      normalizeEmployeeNo,
-    );
-    const unitStats = statsFromSoyalLogs(unitLogs);
-    return {
-      id: g.groupId,
-      name: g.groupName,
-      currentCount: unitStats.currentCount,
-      totalCount: (g.persons || []).length,
-    };
-  });
+  const units = grouped.map((group) => ({
+    id: group.id,
+    name: group.name,
+    currentCount: statsFromSoyalEvents(
+      collectUnitLogs(group, logsByEmployee),
+    ).currentCount,
+    totalCount: group.list.length,
+  }));
   return {
     entryCount: stats.entryCount,
     exitCount: stats.exitCount,
@@ -249,31 +236,29 @@ async function getUnitPersonnel(unitId, siteId, config) {
   const locationId = Number(siteId);
   const persons =
     await personnelService.getPersonsWithAccessByLocationId(locationId);
-  const inUnit = (persons || []).filter(
-    (p) => Number(p.person_group_id) === Number(unitId),
+  const group = groupPersonsByPersonGroup(persons).find(
+    (entry) => entry.id === Number(unitId),
   );
-  const logs = await getTodaySiteLogs({ ...config, locationId }, {});
+  if (!group) return { personnel: [], entryCount: 0, exitCount: 0 };
+  const logs = await getTodayTransitions(locationId, config?.statsResetAt);
   const logsByEmployee = groupEventsByKey(logs, (l) => l.employeeId);
-  const personnel = inUnit.map((p) => {
+  const personnel = group.list.map((p) => {
     const no = normalizeEmployeeNo(p.employee_no);
     const presence = resolvePersonPresenceFromEvents(
       logsByEmployee.get(no) || [],
-      {
-        getDirection: soyalLogDirection,
-        getTime: (log) => log.timestamp,
-      },
+      transitionFields,
     );
     return {
       id: p.id,
-      unitId: p.person_group_id || 0,
+      unitId: group.id,
       employeeId: no,
       name: p.full_name || p.employee_no || "",
       photoUrl: resolvePhotoUrl(p),
       ...personnelPresenceFields(presence, ISO_PERSONNEL_TIME_FORMAT),
     };
   });
-  const unitLogs = collectUnitLogs(inUnit, logsByEmployee, normalizeEmployeeNo);
-  const stats = statsFromSoyalLogs(unitLogs);
+  const unitLogs = collectUnitLogs(group, logsByEmployee);
+  const stats = statsFromSoyalEvents(unitLogs);
   return {
     personnel,
     entryCount: stats.entryCount,

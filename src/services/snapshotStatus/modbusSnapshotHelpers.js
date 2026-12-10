@@ -3,6 +3,7 @@
  */
 
 const { resolveModbusDeviceConfig } = require("../devices/modbusDeviceConfig");
+const { isModbusBusy } = require("../devices/modbusGlobalLimiter");
 const {
   parseBitAddress,
   normalizeModbusRegisterType,
@@ -116,7 +117,8 @@ async function readDiscreteBitRange(deviceConfig, start, end, options = {}) {
       bits.set(start + i, Boolean(first.data[i]));
     }
     return { bits, readOk: true };
-  } catch {
+  } catch (error) {
+    if (isModbusBusy(error)) throw error;
     return { bits: new Map(), readOk: false };
   }
 }

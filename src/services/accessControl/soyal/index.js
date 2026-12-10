@@ -9,5 +9,7 @@ module.exports = {
   soyalEventListenerService: require("./soyalEventListenerService"),
   soyalLocationResolver: require("./soyalLocationResolver"),
   soyalCardImportService: require("./soyalCardImportService"),
+  soyalCardPushService: require("./soyalCardPushService"),
+  soyalPersonMappingService: require("./soyalPersonMappingService"),
   tcpLinkClient: require("./tcpLinkClient"),
 };

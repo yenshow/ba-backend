@@ -5,13 +5,11 @@ const config = require("../../config");
 const permissionService = require("../../access/permissionService");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
-const {
-  validateNewPassword,
-  generateTemporaryPassword,
-} = require("./passwordPolicy");
+const { validateNewPassword } = require("./passwordPolicy");
 
 /** 安裝腳本建立之平台超級管理員（bootstrap）；與一般 role=admin 管理員區分 */
 const PLATFORM_ADMIN_USERNAME = "admin";
+const DEFAULT_USER_PASSWORD = "Aa83124007";
 
 const isPlatformAdminUser = (user) =>
   user?.username === PLATFORM_ADMIN_USERNAME;
@@ -51,7 +49,6 @@ function mapPublicUser(row) {
     username: row.username,
     role: row.role,
     status: row.status,
-    must_change_password: Boolean(row.must_change_password),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -59,7 +56,7 @@ function mapPublicUser(row) {
 
 /**
  * 驗證 JWT 內 tokenVersion 是否與 DB 一致
- * @returns {Promise<{ ok: true, mustChangePassword: boolean } | { ok: false, code: string, message: string }>}
+ * @returns {Promise<{ ok: true } | { ok: false, code: string, message: string }>}
  */
 async function verifyTokenVersion(decoded) {
   if (!decoded?.id) {
@@ -70,7 +67,7 @@ async function verifyTokenVersion(decoded) {
     };
   }
   const [user] = await db.query(
-    "SELECT token_version, must_change_password FROM active_users WHERE id = ? AND status = 'active'",
+    "SELECT token_version FROM active_users WHERE id = ? AND status = 'active'",
     [decoded.id],
   );
   if (!user) {
@@ -91,7 +88,7 @@ async function verifyTokenVersion(decoded) {
       message: "登入已失效，請重新登入",
     };
   }
-  return { ok: true, mustChangePassword: Boolean(user.must_change_password) };
+  return { ok: true };
 }
 
 async function revokeUserTokens(userId) {
@@ -137,27 +134,36 @@ function buildUserQueryConditions(filters) {
   return { whereClause, params };
 }
 
-/** 僅安裝腳本用：建立首位 admin（無 HTTP 端點；role 固定 admin） */
-async function createBootstrapAdminUser({ username, password }) {
-  if (!username || !password) {
-    throwApiError(C.USER_CREDENTIALS_REQUIRED, "username、password 為必填欄位");
-  }
-  validateNewPassword(password);
-
-  const existingUser = await db.query(
-    "SELECT id FROM active_users WHERE username = ?",
-    [username],
+/** 僅安裝腳本用：建立平台管理員，或更新舊版仍待首登改密的帳號。 */
+async function createBootstrapAdminUser() {
+  const passwordHash = await hashPassword(DEFAULT_USER_PASSWORD);
+  const rows = await db.query(
+    `INSERT INTO users (username, password_hash, role, status, must_change_password)
+     VALUES (?, ?, 'admin', 'active', FALSE)
+     ON CONFLICT (username) WHERE archived_at IS NULL DO UPDATE
+     SET password_hash = EXCLUDED.password_hash,
+         must_change_password = FALSE,
+         token_version = users.token_version + 1
+     WHERE users.role = 'admin' AND users.status = 'active' AND users.must_change_password
+     RETURNING id`,
+    [PLATFORM_ADMIN_USERNAME, passwordHash],
   );
-  if (existingUser.length > 0) {
-    throwApiError(C.USER_USERNAME_EXISTS, "用戶名已存在");
-  }
+  return rows.length > 0;
+}
 
-  const passwordHash = await hashPassword(password);
-  const result = await db.query(
-    "INSERT INTO users (username, password_hash, role, status, must_change_password) VALUES (?, ?, 'admin', 'active', TRUE) RETURNING id",
-    [username, passwordHash],
+/** 僅由本機安裝精靈或 CLI 呼叫。 */
+async function resetBootstrapAdminPassword() {
+  const passwordHash = await hashPassword(DEFAULT_USER_PASSWORD);
+  const rows = await db.query(
+    `UPDATE users
+     SET password_hash = ?, must_change_password = FALSE, token_version = token_version + 1
+     WHERE username = ? AND role = 'admin' AND status = 'active' AND archived_at IS NULL
+     RETURNING id`,
+    [passwordHash, PLATFORM_ADMIN_USERNAME],
   );
-  return await getUserById(result[0].id);
+  if (!rows.length) {
+    throwApiError(C.USER_NOT_FOUND, "找不到啟用中的平台管理員 admin");
+  }
 }
 
 async function loginUser(credentials) {
@@ -195,7 +201,6 @@ async function loginUser(credentials) {
     username: user.username,
     role: user.role,
     status: user.status,
-    must_change_password: Boolean(user.must_change_password),
     permissions,
   };
 
@@ -231,7 +236,6 @@ async function refreshUserSession(decoded) {
     username: dbUser.username,
     role: dbUser.role,
     status: dbUser.status,
-    must_change_password: Boolean(dbUser.must_change_password),
     permissions,
   };
 
@@ -271,7 +275,7 @@ async function getUsers(filters = {}) {
     : "created_at";
   const validOrder = order === "asc" || order === "desc" ? order : "desc";
 
-  const query = `SELECT id, username, role, status, must_change_password, created_at, updated_at FROM active_users ${scopedWhere} ORDER BY ${validOrderBy} ${validOrder} LIMIT ${parsedLimit} OFFSET ${parsedOffset}`;
+  const query = `SELECT id, username, role, status, created_at, updated_at FROM active_users ${scopedWhere} ORDER BY ${validOrderBy} ${validOrder} LIMIT ${parsedLimit} OFFSET ${parsedOffset}`;
   const rows = await db.query(query, scopedParams);
   const users = rows.map(mapPublicUser);
   const total = (
@@ -283,7 +287,7 @@ async function getUsers(filters = {}) {
 
 async function getUserById(userId) {
   const users = await db.query(
-    "SELECT id, username, role, status, must_change_password, created_at, updated_at FROM active_users WHERE id = ?",
+    "SELECT id, username, role, status, created_at, updated_at FROM active_users WHERE id = ?",
     [userId],
   );
   if (users.length === 0) {
@@ -434,7 +438,7 @@ function assertPasswordChangeAllowed(currentUser, targetUser) {
 
 /**
  * 自助改密：oldPassword + newPassword
- * 管理員重設：不帶 newPassword → 核發隨機暫密並 must_change_password=true
+ * 管理員重設：不帶 newPassword → 套用固定預設密碼
  */
 async function updatePassword(userId, oldPassword, newPassword, currentUser) {
   const users = await db.query("SELECT * FROM active_users WHERE id = ?", [userId]);
@@ -448,18 +452,12 @@ async function updatePassword(userId, oldPassword, newPassword, currentUser) {
     if (newPassword !== undefined) {
       throwApiError(
         C.USER_CREDENTIALS_REQUIRED,
-        "管理員重設請勿自行指定新密碼；系統將核發隨機暫密",
+        "管理員重設會套用固定預設密碼，請省略新密碼欄位",
       );
     }
 
-    const temporaryPassword = generateTemporaryPassword();
-    await saveChangedPassword(targetUser, temporaryPassword, true);
-
-    return {
-      message: "已重設密碼；請將暫密交給使用者並請其登入後立即變更",
-      temporaryPassword,
-      mustChangePassword: true,
-    };
+    await saveChangedPassword(targetUser, DEFAULT_USER_PASSWORD);
+    return { message: "已重設為預設密碼" };
   }
 
   validateNewPassword(newPassword);
@@ -470,21 +468,18 @@ async function updatePassword(userId, oldPassword, newPassword, currentUser) {
   if (!(await verifyPassword(oldPassword, targetUser.password_hash))) {
     throwApiError(C.USER_OLD_PASSWORD_INVALID, "舊密碼不正確");
   }
-  if (targetUser.must_change_password && await verifyPassword(newPassword, targetUser.password_hash)) {
-    throwApiError(C.USER_PASSWORD_COMMON, "請設定與暫密不同的新密碼");
-  }
-  await saveChangedPassword(targetUser, newPassword, false);
-  return { message: "密碼已更新", mustChangePassword: false };
+  await saveChangedPassword(targetUser, newPassword);
+  return { message: "密碼已更新" };
 }
 
-async function saveChangedPassword(user, password, mustChangePassword) {
+async function saveChangedPassword(user, password) {
   const passwordHash = await hashPassword(password);
   const updated = await db.query(
     `UPDATE users
-     SET password_hash = ?, must_change_password = ?, token_version = token_version + 1
+     SET password_hash = ?, must_change_password = FALSE, token_version = token_version + 1
      WHERE id = ? AND archived_at IS NULL AND token_version = ?
      RETURNING id`,
-    [passwordHash, mustChangePassword, user.id, user.token_version],
+    [passwordHash, user.id, user.token_version],
   );
   if (!updated.length) {
     throwApiError(C.AUTH_TOKEN_REVOKED, "帳號狀態已變更，請重新操作", { statusCode: 401 });
@@ -534,6 +529,7 @@ module.exports = {
   PLATFORM_ADMIN_USERNAME,
   isPlatformAdminUser,
   createBootstrapAdminUser,
+  resetBootstrapAdminPassword,
   createManagedUser,
   loginUser,
   refreshUserSession,
