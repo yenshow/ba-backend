@@ -95,8 +95,10 @@ function normalizeMaskKey(raw) {
 }
 
 const MASK_LABEL = { yes: "有", no: "無" };
+const MASK_CODE = { yes: "Y", no: "N" };
 
 /**
+ * 平台 UI／logs／報表顯示用
  * @param {object|null|undefined} payload
  * @returns {"有"|"無"|null}
  */
@@ -104,6 +106,17 @@ function resolveMaskLabel(payload) {
   if (!payload || typeof payload !== "object") return null;
   const key = normalizeMaskKey(payload.mask);
   return key ? MASK_LABEL[key] : null;
+}
+
+/**
+ * 外部整合（資料庫對接／記錄轉存）輸出用
+ * @param {object|null|undefined} payload
+ * @returns {"Y"|"N"|null}
+ */
+function resolveMaskCode(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const key = normalizeMaskKey(payload.mask);
+  return key ? MASK_CODE[key] : null;
 }
 
 /** 能力集／事件假設：mg/100ml｜mg/L（實機訂閱鍵名待驗證） */
@@ -263,6 +276,7 @@ module.exports = {
   resolveVerifyMethodLabel,
   normalizeMaskKey,
   resolveMaskLabel,
+  resolveMaskCode,
   resolveAlcoholConcentration,
   formatAlcoholConcentrationDisplay,
   resolveOperationalAccessResult,

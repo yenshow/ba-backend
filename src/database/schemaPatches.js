@@ -268,11 +268,15 @@ async function ensureExternalIntegrationTables(pool) {
     DO $$
     BEGIN
       ALTER TABLE record_export_rules
+        DROP CONSTRAINT IF EXISTS record_export_rules_schedule_freq_check;
+      ALTER TABLE record_export_rules
         ADD CONSTRAINT record_export_rules_schedule_freq_check
-        CHECK (schedule_freq IN ('daily','weekly','monthly'));
-    EXCEPTION WHEN duplicate_object THEN
-      NULL;
+        CHECK (schedule_freq IN ('daily','weekly','monthly','interval'));
     END $$;
+  `);
+  await pool.query(`
+    ALTER TABLE record_export_rules
+      ADD COLUMN IF NOT EXISTS export_interval_seconds INTEGER NULL
   `);
   await pool.query(`
     ALTER TABLE record_export_rules
@@ -315,6 +319,10 @@ async function ensureExternalIntegrationTables(pool) {
   await pool.query(`
     ALTER TABLE record_export_rules
       ADD COLUMN IF NOT EXISTS column_delimiter TEXT NOT NULL DEFAULT ','
+  `);
+  await pool.query(`
+    ALTER TABLE record_export_rules
+      ADD COLUMN IF NOT EXISTS include_header BOOLEAN NOT NULL DEFAULT TRUE
   `);
 
   await pool.query(`

@@ -8,7 +8,7 @@ const {
   extractSubEventType,
   resolveAccessControlEvent,
   resolveVerifyMethodLabel,
-  resolveMaskLabel,
+  resolveMaskCode,
   resolveAlcoholConcentration,
   formatAlcoholConcentrationDisplay,
   shouldDisplayAccessEventPicture,
@@ -572,7 +572,7 @@ function buildAccessControlEventDto(row, ctx) {
     exitDeviceIds: ctx.exitDeviceIds,
   });
   const verifyMethod = resolveVerifyMethodLabel(payload) ?? "";
-  const mask = resolveMaskLabel(payload) ?? "";
+  const mask = resolveMaskCode(payload) ?? "";
   const alcohol = resolveAlcoholConcentration(payload);
   const cardFromPayload = payload.cardNo != null ? String(payload.cardNo).trim() : "";
   const cardFromLadder =

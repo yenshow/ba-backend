@@ -12,6 +12,7 @@ const {
   resolveVerifyMethodKey,
   normalizeMaskKey,
   resolveMaskLabel,
+  resolveMaskCode,
   resolveAlcoholConcentration,
   formatAlcoholConcentrationDisplay,
 } = require("../../src/services/peopleCounting/accessControlLogLabels");
@@ -106,6 +107,10 @@ assert.equal(resolveMaskLabel({ mask: "yes" }), "有");
 assert.equal(resolveMaskLabel({ mask: "no" }), "無");
 assert.equal(resolveMaskLabel({ mask: "unknown" }), null);
 assert.equal(resolveMaskLabel({}), null);
+assert.equal(resolveMaskCode({ mask: "yes" }), "Y");
+assert.equal(resolveMaskCode({ mask: "no" }), "N");
+assert.equal(resolveMaskCode({ mask: "unknown" }), null);
+assert.equal(resolveMaskCode({}), null);
 
 const faceWithMask = parseEventJson(`{
   "eventType": "AccessControllerEvent",

@@ -421,7 +421,7 @@ async function listAllPersonsForExport(filters, sortOrder) {
   return items;
 }
 
-async function getExportXlsxBuffer(filters = {}, options = {}) {
+async function collectPersonExportRows(filters = {}, options = {}) {
   const schema = await getProfileSchema();
   const fields = schema.fields || [];
   const headers = getExportSpreadsheetHeaders(fields);
@@ -429,15 +429,22 @@ async function getExportXlsxBuffer(filters = {}, options = {}) {
   const platesByPerson = await personLicensePlateService.listPlateNumbersByPersonIds(
     persons.map((p) => p.id),
   );
-  const workbook = new ExcelJS.Workbook();
-  const sheet = workbook.addWorksheet("export");
-  sheet.addRow(headers);
-  for (const person of persons) {
-    const row = buildPersonExportRow(
+  const rows = persons.map((person) =>
+    buildPersonExportRow(
       person,
       fields,
       platesByPerson.get(Number(person.id)) || [],
-    );
+    ),
+  );
+  return { headers, rows };
+}
+
+async function getExportXlsxBuffer(filters = {}, options = {}) {
+  const { headers, rows } = await collectPersonExportRows(filters, options);
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("export");
+  sheet.addRow(headers);
+  for (const row of rows) {
     sheet.addRow(headers.map((header) => row[header] ?? ""));
   }
   return Buffer.from(await workbook.xlsx.writeBuffer());

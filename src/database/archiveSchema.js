@@ -51,6 +51,7 @@ const legacyAuditMigrations = [
 const identityUniquenessMigration = "active_identity_uniqueness_v1";
 const activeUsersPasswordFlagMigration = "active_users_password_flag_v1";
 const activeExternalSyncCursorMigration = "active_external_sync_cursor_v1";
+const activeRecordExportHeaderMigration = "active_record_export_header_v1";
 
 const parentConditions = {
   locations: "EXISTS (SELECT 1 FROM public.active_zones z WHERE z.id = locations.zone_id)",
@@ -413,6 +414,7 @@ async function ensureArchiveSchema(pool) {
         identityUniquenessMigration,
         activeUsersPasswordFlagMigration,
         activeExternalSyncCursorMigration,
+        activeRecordExportHeaderMigration,
         ...legacyAuditMigrations,
       ]],
     );
@@ -457,6 +459,16 @@ async function ensureArchiveSchema(pool) {
           WITH LOCAL CHECK OPTION;
       `);
       await markMigration(client, activeExternalSyncCursorMigration);
+    }
+
+    if (!applied.has(activeRecordExportHeaderMigration)) {
+      await client.query(`
+        CREATE OR REPLACE VIEW public.active_record_export_rules AS
+          SELECT public.record_export_rules.*
+          FROM public.record_export_rules WHERE archived_at IS NULL
+          WITH LOCAL CHECK OPTION;
+      `);
+      await markMigration(client, activeRecordExportHeaderMigration);
     }
 
     await client.query("COMMIT");

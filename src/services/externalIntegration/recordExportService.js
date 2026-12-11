@@ -12,6 +12,9 @@ const {
   normalizeScheduleFreq,
   normalizeScheduleDay,
   resolveExportWindow,
+  clampExportIntervalSeconds,
+  MIN_EXPORT_INTERVAL_SECONDS,
+  MAX_EXPORT_INTERVAL_SECONDS,
 } = require("./exportSchedule");
 
 const CSV_BOM = "\uFEFF";
@@ -59,6 +62,10 @@ function normalizeColumnDelimiter(raw, outputFormat) {
   return s;
 }
 
+function normalizeIncludeHeader(raw) {
+  return raw !== false;
+}
+
 function buildExportContent(events, fields, adapter, rule) {
   const delimiter = normalizeColumnDelimiter(rule.column_delimiter, rule.output_format);
   const delimiterChars = [...delimiter];
@@ -71,8 +78,12 @@ function buildExportContent(events, fields, adapter, rule) {
   const headers = fields.map((field) =>
     escapeCell(field.headerLabel || adapter.getFieldByKey(field.fieldKey)?.label || field.fieldKey),
   );
-  let content = normalizeOutputFormat(rule.output_format) === "csv" && delimiter === "," ? CSV_BOM : "";
-  content += headers.join(delimiter) + "\n";
+  const includeHeader = normalizeIncludeHeader(rule.include_header);
+  let content =
+    normalizeOutputFormat(rule.output_format) === "csv" && delimiter === "," ? CSV_BOM : "";
+  if (includeHeader) {
+    content += headers.join(delimiter) + "\n";
+  }
   for (const event of events) {
     content += fields
       .map((field) => escapeCell(adapter.mapValue(event, field.fieldKey, field)))
@@ -159,9 +170,14 @@ async function listRules(eventType) {
         r.column_delimiter && String(r.column_delimiter).length > 0
           ? r.column_delimiter
           : defaultDelimiterForFormat(r.output_format),
+      includeHeader: normalizeIncludeHeader(r.include_header),
       exportTime: String(r.export_time).slice(0, 5),
       scheduleFreq: normalizeScheduleFreq(r.schedule_freq) || "daily",
       scheduleDay: r.schedule_day != null ? Number(r.schedule_day) : null,
+      exportIntervalSeconds:
+        normalizeScheduleFreq(r.schedule_freq) === "interval"
+          ? clampExportIntervalSeconds(r.export_interval_seconds)
+          : null,
       storageType: r.storage_type,
       localDir: r.local_dir ?? "",
       sftp:
@@ -190,13 +206,16 @@ function validateRulePayload(payload, options = {}) {
   const filenamePrefix = requireNonEmpty(payload.filenamePrefix, "檔案名稱前綴");
   const dateFormat = requireNonEmpty(payload.dateFormat, "檔名日期格式");
   const timeFormat = requireNonEmpty(payload.timeFormat, "檔名時間格式");
-  const exportTime = requireTimeHHmm(payload.exportTime, "匯出時間");
   const scheduleFreq = normalizeScheduleFreq(payload.scheduleFreq ?? "daily");
   if (!scheduleFreq) {
-    throwApiError(C.VALIDATION_CUSTOM, "排程頻率必須為 daily／weekly／monthly", {
+    throwApiError(C.VALIDATION_CUSTOM, "排程頻率必須為 daily／weekly／monthly／interval", {
       statusCode: 400,
     });
   }
+  const exportTime =
+    scheduleFreq === "interval"
+      ? requireTimeHHmm(payload.exportTime || "00:00", "匯出時間")
+      : requireTimeHHmm(payload.exportTime, "匯出時間");
   const scheduleDay = normalizeScheduleDay(scheduleFreq, payload.scheduleDay);
   if (scheduleFreq === "weekly" && scheduleDay == null) {
     throwApiError(C.VALIDATION_CUSTOM, "每週排程須指定星期（1=一…7=日）", {
@@ -208,8 +227,25 @@ function validateRulePayload(payload, options = {}) {
       statusCode: 400,
     });
   }
+  let exportIntervalSeconds = null;
+  if (scheduleFreq === "interval") {
+    const n = Number(payload.exportIntervalSeconds);
+    if (!Number.isFinite(n)) {
+      throwApiError(C.VALIDATION_CUSTOM, "間隔轉存須指定間隔秒數", { statusCode: 400 });
+    }
+    const sec = Math.trunc(n);
+    if (sec < MIN_EXPORT_INTERVAL_SECONDS || sec > MAX_EXPORT_INTERVAL_SECONDS) {
+      throwApiError(
+        C.VALIDATION_CUSTOM,
+        `間隔須為 ${MIN_EXPORT_INTERVAL_SECONDS}–${MAX_EXPORT_INTERVAL_SECONDS} 秒（1 分鐘～24 小時）`,
+        { statusCode: 400 },
+      );
+    }
+    exportIntervalSeconds = sec;
+  }
   const outputFormat = normalizeOutputFormat(payload.outputFormat);
   const columnDelimiter = normalizeColumnDelimiter(payload.columnDelimiter, outputFormat);
+  const includeHeader = normalizeIncludeHeader(payload.includeHeader);
   const storageType = normalizeStorageType(payload.storageType);
 
   const rawFilter =
@@ -265,9 +301,11 @@ function validateRulePayload(payload, options = {}) {
     timeFormat,
     outputFormat,
     columnDelimiter,
+    includeHeader,
     exportTime,
     scheduleFreq,
     scheduleDay,
+    exportIntervalSeconds,
     storageType,
     localDir,
     sftp,
@@ -305,9 +343,11 @@ async function upsertRule(ruleId, payload) {
       normalized.timeFormat,
       normalized.outputFormat,
       normalized.columnDelimiter,
+      normalized.includeHeader,
       normalized.exportTime,
       normalized.scheduleFreq,
       normalized.scheduleDay,
+      normalized.exportIntervalSeconds,
       normalized.storageType,
       normalized.storageType === "local" ? normalized.localDir : null,
       normalized.storageType === "sftp" ? normalized.sftp.host : null,
@@ -322,9 +362,9 @@ async function upsertRule(ruleId, payload) {
       const rows = await q(
         `
           INSERT INTO record_export_rules
-            (event_type, name, enabled, filename_prefix, date_format, time_format, output_format, column_delimiter, export_time, schedule_freq, schedule_day, storage_type, local_dir, sftp_host, sftp_port, sftp_username, sftp_password_enc, sftp_remote_dir, filter_json)
+            (event_type, name, enabled, filename_prefix, date_format, time_format, output_format, column_delimiter, include_header, export_time, schedule_freq, schedule_day, export_interval_seconds, storage_type, local_dir, sftp_host, sftp_port, sftp_username, sftp_password_enc, sftp_remote_dir, filter_json)
           VALUES
-            (?, ?, ?, ?, ?, ?, ?, ?, ?::time, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::time, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
           RETURNING id
         `,
         params,
@@ -335,8 +375,8 @@ async function upsertRule(ruleId, payload) {
       const updated = await q(
         `
           UPDATE record_export_rules
-          SET event_type = ?, name = ?, enabled = ?, filename_prefix = ?, date_format = ?, time_format = ?, output_format = ?, column_delimiter = ?, export_time = ?::time,
-              schedule_freq = ?, schedule_day = ?,
+          SET event_type = ?, name = ?, enabled = ?, filename_prefix = ?, date_format = ?, time_format = ?, output_format = ?, column_delimiter = ?, include_header = ?, export_time = ?::time,
+              schedule_freq = ?, schedule_day = ?, export_interval_seconds = ?,
               storage_type = ?, local_dir = ?, sftp_host = ?, sftp_port = ?, sftp_username = ?, sftp_password_enc = ?, sftp_remote_dir = ?,
               filter_json = ?::jsonb, updated_at = CURRENT_TIMESTAMP
           WHERE id = ? AND archived_at IS NULL
@@ -473,6 +513,7 @@ async function runRecordExportRule(ruleId) {
   const { start, end } = resolveExportWindow({
     scheduleFreq: rule.schedule_freq,
     scheduleDay: rule.schedule_day,
+    exportIntervalSeconds: rule.export_interval_seconds,
     now,
   });
 

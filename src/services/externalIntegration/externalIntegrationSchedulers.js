@@ -10,7 +10,9 @@ const {
   computeNextExportRunAt,
   normalizeScheduleFreq,
   clampPushIntervalSeconds,
+  clampExportIntervalSeconds,
   nextRealtimeRunAt,
+  nextExportIntervalRunAt,
 } = require("./exportSchedule");
 
 function createFixedScheduler({ logger: schedLogger, loadJobs }) {
@@ -185,7 +187,7 @@ function startRecordExport() {
     logger: recordExportLogger,
     loadJobs: async () => {
       const rules = await db.query(
-        `SELECT id, export_time, schedule_freq, schedule_day
+        `SELECT id, export_time, schedule_freq, schedule_day, export_interval_seconds
          FROM active_record_export_rules WHERE enabled = TRUE ORDER BY id ASC`,
         [],
       );
@@ -193,13 +195,28 @@ function startRecordExport() {
 
       const byKey = new Map();
       for (const rule of rules) {
-        const time = String(rule.export_time).slice(0, 5);
         const freq = normalizeScheduleFreq(rule.schedule_freq) || "daily";
+        if (freq === "interval") {
+          const intervalSeconds = clampExportIntervalSeconds(rule.export_interval_seconds);
+          const key = `record-export-interval-${intervalSeconds}`;
+          if (!byKey.has(key)) {
+            byKey.set(key, {
+              key,
+              kind: "interval",
+              intervalSeconds,
+              ruleIds: [],
+            });
+          }
+          byKey.get(key).ruleIds.push(rule.id);
+          continue;
+        }
+        const time = String(rule.export_time).slice(0, 5);
         const day = rule.schedule_day != null ? Number(rule.schedule_day) : 0;
         const key = `record-export-${freq}-${day || 0}-${time}`;
         if (!byKey.has(key)) {
           byKey.set(key, {
             key,
+            kind: "fixed",
             freq,
             day: rule.schedule_day,
             timeHHmm: time,
@@ -210,12 +227,15 @@ function startRecordExport() {
       }
 
       return [...byKey.values()].map((group) => {
-        const resolveNext = () =>
-          computeNextExportRunAt({
-            scheduleFreq: group.freq,
-            scheduleDay: group.day,
-            timeHHmm: group.timeHHmm,
-          });
+        const resolveNext =
+          group.kind === "interval"
+            ? () => nextExportIntervalRunAt(group.intervalSeconds)
+            : () =>
+                computeNextExportRunAt({
+                  scheduleFreq: group.freq,
+                  scheduleDay: group.day,
+                  timeHHmm: group.timeHHmm,
+                });
         return {
           key: group.key,
           nextAt: resolveNext(),

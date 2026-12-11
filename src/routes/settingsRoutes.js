@@ -11,6 +11,7 @@ const {
 const {
 	HOME_SETTINGS_PERMISSION,
 	isHomeAppearanceSettingKey,
+	isOptionalSettingReadKey,
 } = require("../access/catalog");
 const asyncHandler = require("../utils/asyncHandler");
 const { validateRequired } = require("../middleware/validation");
@@ -99,9 +100,9 @@ router.get("/", authenticate, asyncHandler(async (req, res) => {
  */
 router.get("/:key", authenticate, asyncHandler(async (req, res) => {
 	const { key } = req.params;
-	const isOptionalHomeKey = isHomeAppearanceSettingKey(String(key));
+	const isOptionalKey = isOptionalSettingReadKey(String(key));
 	const setting = await settingsService.getSettingByKey(key, {
-		throwIfNotFound: !isOptionalHomeKey,
+		throwIfNotFound: !isOptionalKey,
 	});
 	res.sendSuccess({ setting });
 }));

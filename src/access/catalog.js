@@ -582,7 +582,13 @@ const HOME_SETTINGS_PERMISSION = "system.home.settings.update";
 
 const isHomeAppearanceSettingKey = (key) => {
   if (key == null || typeof key !== "string") return false;
-  return key === "safety_banner_message" || key.startsWith("home_");
+  return key.startsWith("home_") || key.startsWith("safety_banner_");
+};
+
+/** GET 時不存在可回 null 的 key（首頁外觀＋平台導覽） */
+const isOptionalSettingReadKey = (key) => {
+  if (key == null || typeof key !== "string") return false;
+  return isHomeAppearanceSettingKey(key) || key === "setup_wizard";
 };
 
 module.exports = {
@@ -590,6 +596,7 @@ module.exports = {
   MODBUS_CONTROL_SCOPE_PERMISSION,
   HOME_SETTINGS_PERMISSION,
   isHomeAppearanceSettingKey,
+  isOptionalSettingReadKey,
   getCatalogModulesForProfile,
   getPermissionSeedRows,
   getAllPermissionCodes,

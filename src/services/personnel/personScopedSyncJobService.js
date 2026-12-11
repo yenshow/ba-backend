@@ -29,11 +29,34 @@ function trackJobWrite(job, promise) {
   return p;
 }
 
+/** person_sync 進度：只計 stage=person（同地點 sync）；子步驟僅更新 currentStage */
 function createPersonJobReporter(job) {
   const progress = job.progress;
+  const countsTowardProgress = (stage) =>
+    String(stage || "").trim() === "person";
+  const bump = (key, n = 1) => {
+    progress[key] = (Number(progress[key]) || 0) + n;
+  };
+
   return {
     setTotals: (patch) => {
-      Object.assign(progress, patch || {});
+      if (!patch) return;
+      // 對齊 createLocationJobReporter：totalOps → total
+      if (patch.totalOps != null) progress.total = Number(patch.totalOps) || 0;
+      if (patch.total != null) progress.total = Number(patch.total) || 0;
+      if (patch.targetPersonsTotal != null) {
+        progress.targetPersonsTotal = patch.targetPersonsTotal;
+      }
+      if (patch.deviceTotal != null) progress.deviceTotal = patch.deviceTotal;
+      for (const key of [
+        "completed",
+        "succeeded",
+        "failed",
+        "skipped",
+        "attempted",
+      ]) {
+        if (patch[key] != null) progress[key] = Number(patch[key]) || 0;
+      }
       job._flushProgress?.(true);
     },
     markDevice: ({ deviceId, deviceIndex, deviceTotal }) => {
@@ -42,19 +65,47 @@ function createPersonJobReporter(job) {
       if (deviceTotal != null) progress.deviceTotal = deviceTotal;
       job._flushProgress?.();
     },
+    /** 車牌／電梯等非 deviceOps 路徑：計入一單位並保留 domain 文案 */
+    completeUnit: ({ ok = true, stage = null, action = null, message = null } = {}) => {
+      bump("attempted", 1);
+      bump("completed", 1);
+      if (ok) bump("succeeded", 1);
+      else bump("failed", 1);
+      if (stage != null) progress.currentStage = stage;
+      if (action != null) progress.currentAction = action;
+      job._flushProgress?.(true);
+      const payload = {
+        employeeNo: progress.currentEmployeeNo ?? null,
+        deviceId: null,
+        action: action ?? "sync",
+        stage: stage ?? "person",
+        ok: Boolean(ok),
+        message: message || null,
+        at: Date.now(),
+      };
+      trackJobWrite(job, personSyncJobStore.appendItem(job.jobId, "tail", payload));
+      if (!ok) {
+        trackJobWrite(
+          job,
+          personSyncJobStore.appendItem(job.jobId, "issues", payload),
+        );
+      }
+    },
     startOp: ({ employeeNo, deviceId, action, stage }) => {
       progress.currentEmployeeNo = employeeNo ?? null;
       progress.currentDeviceId = deviceId ?? null;
       progress.currentAction = action ?? null;
       progress.currentStage = stage ?? null;
-      progress.attempted = (progress.attempted || 0) + 1;
+      if (countsTowardProgress(stage)) bump("attempted", 1);
       job._flushProgress?.();
       return Date.now();
     },
     finishOp: ({ employeeNo, deviceId, action, stage, startedAt, ok, message }) => {
-      progress.completed = (progress.completed || 0) + 1;
-      if (ok) progress.succeeded = (progress.succeeded || 0) + 1;
-      else progress.failed = (progress.failed || 0) + 1;
+      if (countsTowardProgress(stage)) {
+        bump("completed", 1);
+        if (ok) bump("succeeded", 1);
+        else bump("failed", 1);
+      }
       progress.currentEmployeeNo = employeeNo ?? null;
       progress.currentDeviceId = deviceId ?? null;
       progress.currentAction = action ?? null;
@@ -80,8 +131,15 @@ function createPersonJobReporter(job) {
       }
     },
     skipOp: ({ employeeNo, deviceId, action, stage, message }) => {
-      progress.skipped = (progress.skipped || 0) + 1;
-      progress.completed = (progress.completed || 0) + 1;
+      if (countsTowardProgress(stage)) {
+        bump("skipped", 1);
+        bump("completed", 1);
+        bump("attempted", 1);
+      }
+      progress.currentEmployeeNo = employeeNo ?? null;
+      progress.currentDeviceId = deviceId ?? null;
+      progress.currentAction = action ?? null;
+      progress.currentStage = stage ?? null;
       job._flushProgress?.();
       trackJobWrite(
         job,
@@ -98,6 +156,24 @@ function createPersonJobReporter(job) {
       );
     },
   };
+}
+
+/** 預估一人同步的人員層 ops（門禁／攝影機設備數；車牌／電梯另計） */
+async function countAccessDeviceOpsForLocations(locationIds) {
+  let n = 0;
+  for (const locationId of locationIds || []) {
+    const id = Number(locationId);
+    if (!Number.isFinite(id) || id <= 0) continue;
+    const devs =
+      await personSyncJobService.getPeopleCountingDevicesForLocation(id);
+    if (!devs) continue;
+    const accessDeviceIds = new Set([
+      ...(devs.entryDeviceIds || []),
+      ...(devs.exitDeviceIds || []),
+    ]);
+    n += accessDeviceIds.size + (devs.cameraDeviceIds || []).length;
+  }
+  return n;
 }
 
 async function findRunningPersonSyncJob(personId) {
@@ -304,10 +380,29 @@ async function runPersonSync(job, params) {
   job.progress.waitMessage = null;
   job._flushProgress?.(true);
 
+  const isActive = String(personRow.status || "") === "active";
+  // 啟用：每人／設備一單位；撤權一律按設備；非啟用下發改 skipOp（每地點 1）
+  const accessDeviceOps =
+    domains.has("access") && isActive
+      ? await countAccessDeviceOpsForLocations(accessSyncList)
+      : 0;
+  const revokeDeviceOps = domains.has("access")
+    ? await countAccessDeviceOpsForLocations(revokeLocationIds)
+    : 0;
+  const inactiveSkipUnits =
+    domains.has("access") && !isActive ? accessSyncList.length : 0;
+  const plateUnit = domains.has("plates") && isActive ? 1 : 0;
+  const elevUnits =
+    domains.has("elevator") && isActive ? elevatorLocIds.length : 0;
+
   reporter.setTotals({
     targetPersonsTotal: 1,
     total:
-      accessSyncList.length + revokeLocationIds.length + elevatorLocIds.length,
+      accessDeviceOps +
+      revokeDeviceOps +
+      inactiveSkipUnits +
+      plateUnit +
+      elevUnits,
     completed: 0,
     succeeded: 0,
     failed: 0,
@@ -318,6 +413,7 @@ async function runPersonSync(job, params) {
   if (domains.has("access")) {
     for (const locationId of revokeLocationIds) {
       job.progress.currentLocationId = locationId;
+      job.progress.currentStage = "access";
       job._flushProgress?.(true);
       await removePersonAccessAtLocation(
         person.employeeNo,
@@ -329,6 +425,7 @@ async function runPersonSync(job, params) {
     }
     for (const locationId of accessSyncList) {
       job.progress.currentLocationId = locationId;
+      job.progress.currentStage = "access";
       job._flushProgress?.(true);
       if (String(personRow.status || "") !== "active") {
         reporter.skipOp({
@@ -346,13 +443,16 @@ async function runPersonSync(job, params) {
   }
 
   if (domains.has("plates") && String(personRow.status || "") === "active") {
+    let plateOk = true;
     try {
       const vehiclePlateSyncService = require("../vehicleAccess/vehiclePlateSyncService");
       job.progress.currentStage = "plates";
+      job.progress.currentEmployeeNo = person.employeeNo;
       job._flushProgress?.(true);
       const plateResult =
         await vehiclePlateSyncService.syncPersonPlates(personId);
       if (plateResult?.failures?.length) {
+        plateOk = false;
         for (const f of plateResult.failures) {
           warnings.push({
             type: "plates",
@@ -362,20 +462,36 @@ async function runPersonSync(job, params) {
         }
       }
     } catch (err) {
+      plateOk = false;
       warnings.push({
         type: "plates",
         employeeNo: person.employeeNo,
         message: toMessage(err),
       });
     }
+    reporter.completeUnit({
+      ok: plateOk,
+      stage: "plates",
+      action: "sync",
+      message: plateOk ? null : "車牌同步失敗",
+    });
   }
 
   if (domains.has("elevator") && String(personRow.status || "") === "active") {
     for (const locationId of elevatorLocIds) {
       job.progress.currentLocationId = locationId;
       job.progress.currentStage = "elevator";
+      job.progress.currentEmployeeNo = person.employeeNo;
       job._flushProgress?.(true);
+      const warnBefore = warnings.length;
       await syncPersonElevatorAtLocation(personRow, locationId, warnings, job);
+      const elevOk = warnings.length === warnBefore;
+      reporter.completeUnit({
+        ok: elevOk,
+        stage: "elevator",
+        action: "sync",
+        message: elevOk ? null : "電梯同步失敗",
+      });
       if (STEP_DELAY_MS > 0) await sleep(STEP_DELAY_MS);
     }
   }

@@ -1,20 +1,24 @@
 /**
- * 轉存排程：頻率（daily／weekly／monthly）＋錨點日 00:00 資料窗
+ * 轉存排程：頻率（daily／weekly／monthly／interval）
+ * - fixed（日／週／月）：錨點日 00:00 資料窗；觸發時刻 HH:mm 只影響 nextAt
+ * - interval：每 N 秒觸發；資料窗 [now−interval, now)
  * 對接（sync）固定推播共用 computeNextDailyRunAt；即時推播由 scheduler 以間隔重排。
- *
- * 資料窗半開 [prev, curr)：curr＝最近已到（含今日）的排程日 00:00；
- * prev＝上一週期同錨點。觸發時刻 HH:mm 只影響 nextAt，不影響窗。
  */
 const { DateTime } = require("luxon");
 
 const ZONE = "Asia/Taipei";
-const FREQS = new Set(["daily", "weekly", "monthly"]);
+const FREQS = new Set(["daily", "weekly", "monthly", "interval"]);
 
 /** 資料庫對接推播 */
 const PUSH_MODE_FIXED = "fixed";
 const PUSH_MODE_REALTIME = "realtime";
 const MIN_PUSH_INTERVAL_SECONDS = 3;
 const MAX_PUSH_INTERVAL_SECONDS = 1800;
+
+/** 記錄轉存間隔：最短 1 分鐘、最長 24 小時 */
+const MIN_EXPORT_INTERVAL_SECONDS = 60;
+const MAX_EXPORT_INTERVAL_SECONDS = 24 * 60 * 60;
+const DEFAULT_EXPORT_INTERVAL_SECONDS = 30 * 60;
 
 function normalizePushMode(raw) {
   const v = String(raw ?? PUSH_MODE_FIXED).trim().toLowerCase();
@@ -23,19 +27,44 @@ function normalizePushMode(raw) {
   return "";
 }
 
-function clampPushIntervalSeconds(raw) {
+function clampIntervalSeconds(raw, min, max, fallback) {
   const n = Number(raw);
-  if (!Number.isFinite(n)) return MIN_PUSH_INTERVAL_SECONDS;
-  return Math.min(
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function clampPushIntervalSeconds(raw) {
+  return clampIntervalSeconds(
+    raw,
+    MIN_PUSH_INTERVAL_SECONDS,
     MAX_PUSH_INTERVAL_SECONDS,
-    Math.max(MIN_PUSH_INTERVAL_SECONDS, Math.trunc(n)),
+    MIN_PUSH_INTERVAL_SECONDS,
   );
 }
 
-function nextRealtimeRunAt(intervalSeconds, now = DateTime.now().setZone(ZONE)) {
+function clampExportIntervalSeconds(raw) {
+  return clampIntervalSeconds(
+    raw,
+    MIN_EXPORT_INTERVAL_SECONDS,
+    MAX_EXPORT_INTERVAL_SECONDS,
+    DEFAULT_EXPORT_INTERVAL_SECONDS,
+  );
+}
+
+/** 對接即時／轉存間隔共用：now + N 秒 */
+function nextIntervalRunAt(intervalSeconds, now = DateTime.now().setZone(ZONE)) {
   const base =
     now instanceof DateTime ? now.setZone(ZONE) : DateTime.fromJSDate(now).setZone(ZONE);
-  return base.plus({ seconds: clampPushIntervalSeconds(intervalSeconds) });
+  const sec = Math.max(1, Math.trunc(Number(intervalSeconds) || 1));
+  return base.plus({ seconds: sec });
+}
+
+function nextRealtimeRunAt(intervalSeconds, now = DateTime.now().setZone(ZONE)) {
+  return nextIntervalRunAt(clampPushIntervalSeconds(intervalSeconds), now);
+}
+
+function nextExportIntervalRunAt(intervalSeconds, now = DateTime.now().setZone(ZONE)) {
+  return nextIntervalRunAt(clampExportIntervalSeconds(intervalSeconds), now);
 }
 
 function normalizeScheduleFreq(raw) {
@@ -43,9 +72,9 @@ function normalizeScheduleFreq(raw) {
   return FREQS.has(v) ? v : "";
 }
 
-/** weekly: 1–7 (ISO)；monthly: 1–31；daily: null */
+/** weekly: 1–7 (ISO)；monthly: 1–31；daily／interval: null */
 function normalizeScheduleDay(freq, raw) {
-  if (freq === "daily") return null;
+  if (freq === "daily" || freq === "interval") return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
   const day = Math.trunc(n);
@@ -99,11 +128,23 @@ function previousAnchor(curr, freq, scheduleDay) {
 function resolveExportWindow({
   scheduleFreq = "daily",
   scheduleDay = null,
+  exportIntervalSeconds = null,
   now = new Date(),
 }) {
   const freq = normalizeScheduleFreq(scheduleFreq) || "daily";
-  const day = normalizeScheduleDay(freq, scheduleDay);
   const zonedNow = DateTime.fromJSDate(now).setZone(ZONE);
+  if (freq === "interval") {
+    const sec = clampExportIntervalSeconds(exportIntervalSeconds);
+    const end = zonedNow;
+    const start = end.minus({ seconds: sec });
+    return {
+      start: start.toJSDate(),
+      end: end.toJSDate(),
+      startIso: start.toISO(),
+      endIso: end.toISO(),
+    };
+  }
+  const day = normalizeScheduleDay(freq, scheduleDay);
   const curr = currentAnchorAt(zonedNow, freq, day ?? 1);
   const prev = previousAnchor(curr, freq, day ?? 1);
   return {
@@ -114,14 +155,18 @@ function resolveExportWindow({
   };
 }
 
-/** 下一次觸發：排程日 + export_time HH:mm */
+/** 下一次觸發：固定＝排程日 + HH:mm；間隔＝now + interval */
 function computeNextExportRunAt({
   scheduleFreq = "daily",
   scheduleDay = null,
   timeHHmm = "00:00",
+  exportIntervalSeconds = null,
   now = DateTime.now().setZone(ZONE),
 }) {
   const freq = normalizeScheduleFreq(scheduleFreq) || "daily";
+  if (freq === "interval") {
+    return nextExportIntervalRunAt(exportIntervalSeconds, now);
+  }
   const day = normalizeScheduleDay(freq, scheduleDay);
   const { hour, minute } = parseHHmm(timeHHmm);
   const zonedNow =
@@ -169,9 +214,16 @@ module.exports = {
   PUSH_MODE_REALTIME,
   MIN_PUSH_INTERVAL_SECONDS,
   MAX_PUSH_INTERVAL_SECONDS,
+  MIN_EXPORT_INTERVAL_SECONDS,
+  MAX_EXPORT_INTERVAL_SECONDS,
+  DEFAULT_EXPORT_INTERVAL_SECONDS,
   normalizePushMode,
+  clampIntervalSeconds,
   clampPushIntervalSeconds,
+  nextIntervalRunAt,
   nextRealtimeRunAt,
+  clampExportIntervalSeconds,
+  nextExportIntervalRunAt,
   normalizeScheduleFreq,
   normalizeScheduleDay,
   resolveExportWindow,
