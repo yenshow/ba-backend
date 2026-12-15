@@ -14,6 +14,10 @@ const {
 } = require("../alerts/alertEmailNotifier");
 const { processPendingAlertActions } = require("../alerts/alertActionJobs");
 const {
+  DEVICE_FEATURES,
+  ALERT_FEATURES,
+} = require("../license/backgroundScheduleMatrix");
+const {
   FAST_POLL_MS,
   STANDARD_POLL_MS,
   ELEVATOR_POLL_IDLE_MS,
@@ -32,6 +36,7 @@ const monitoringTaskRegistry = [
   {
     taskId: TASK_IDS.deviceConnectivity,
     systemName: "設備連線狀態",
+    requiresAnyFeature: DEVICE_FEATURES,
     taskFunction: async () => {
       await deviceConnectivityService.checkAndBroadcastConnectivity();
       return { nextIntervalMs: STANDARD_POLL_MS };
@@ -73,6 +78,7 @@ const monitoringTaskRegistry = [
   {
     taskId: TASK_IDS.alertActions,
     systemName: "警報工作佇列",
+    requiresAnyFeature: ALERT_FEATURES,
     taskFunction: async () => {
       await processPendingAlertActions();
       return { nextIntervalMs: STANDARD_POLL_MS };
@@ -82,6 +88,7 @@ const monitoringTaskRegistry = [
   {
     taskId: TASK_IDS.alertEmailResend,
     systemName: "警報 Email 重送",
+    requiresAnyFeature: ALERT_FEATURES,
     taskFunction: async () => {
       await processActiveAlertEmailResends({ limit: 50 });
       return { nextIntervalMs: STANDARD_POLL_MS };

@@ -1529,7 +1529,7 @@ const environmentAdapter = {
 /** 各事件類型共用：客戶 ERP／導入模板預留空白欄（表頭／第三方欄名自訂） */
 const BLANK_FIELD_COUNT = 3;
 
-/** 在 catalog 末端附加空白欄，並讓 mapValue 對 constantEmpty 固定回傳 "" */
+/** 在 catalog 末端附加空白欄，並讓 mapValue 對 constantEmpty 固定回傳 "-" */
 function withBlankFields(adapter, count = BLANK_FIELD_COUNT) {
   const blanks = Array.from({ length: count }, (_, i) => ({
     key: `blank${i + 1}`,
@@ -1544,7 +1544,7 @@ function withBlankFields(adapter, count = BLANK_FIELD_COUNT) {
     catalog,
     getFieldByKey,
     mapValue(evt, fieldKey, fieldConfig) {
-      if (getFieldByKey(fieldKey)?.constantEmpty) return "";
+      if (getFieldByKey(fieldKey)?.constantEmpty) return "-";
       return origMap(evt, fieldKey, fieldConfig);
     },
   };

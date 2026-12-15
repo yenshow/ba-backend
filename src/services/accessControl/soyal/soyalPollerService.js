@@ -328,6 +328,7 @@ const start = async () => {
 };
 
 const stop = async () => {
+  const wasRunning = running || Boolean(loopPromise);
   stopRequested = true;
   if (loopPromise) {
     try {
@@ -337,7 +338,9 @@ const stop = async () => {
     }
   }
   running = false;
-  linkLogger.info("701 TCP-Link 輪詢已停止");
+  if (wasRunning) {
+    linkLogger.info("701 TCP-Link 輪詢已停止");
+  }
   return { stopped: true };
 };
 

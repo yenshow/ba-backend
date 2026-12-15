@@ -3,6 +3,10 @@ const logger = require("../../utils/logger");
 const db = require("../../database/db");
 const recordExportService = require("./recordExportService");
 const { runExternalSyncOnce } = require("./externalSyncService");
+const licenseService = require("../license/licenseService");
+const {
+  isExportEventTypeLicensed,
+} = require("../license/backgroundScheduleMatrix");
 const {
   ZONE,
   PUSH_MODE_REALTIME,
@@ -15,20 +19,33 @@ const {
   nextExportIntervalRunAt,
 } = require("./exportSchedule");
 
+const SCHEMA_BACKOFF_MS = 15 * 60 * 1000;
+
+function isMissingColumnError(err) {
+  const msg = String(err?.message || err || "");
+  return /column .* does not exist/i.test(msg);
+}
+
 function createFixedScheduler({ logger: schedLogger, loadJobs }) {
   const timers = new Map();
   let stopped = false;
+  let schemaBackoffTimer = null;
+  let schemaErrorLogged = false;
 
   const clearAll = () => {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
+    if (schemaBackoffTimer) {
+      clearTimeout(schemaBackoffTimer);
+      schemaBackoffTimer = null;
+    }
   };
 
   const armTimer = (job, nextAt) => {
     if (timers.has(job.key)) {
       clearTimeout(timers.get(job.key));
-      timers.delete(job.key);
     }
+    timers.delete(job.key);
 
     const nowMs = DateTime.now().setZone(ZONE).toMillis();
     const delayMs = Math.max(1000, nextAt.toMillis() - nowMs);
@@ -73,7 +90,22 @@ function createFixedScheduler({ logger: schedLogger, loadJobs }) {
     let jobs = [];
     try {
       jobs = await loadJobs();
+      schemaErrorLogged = false;
     } catch (err) {
+      if (isMissingColumnError(err)) {
+        if (!schemaErrorLogged) {
+          schedLogger?.warn?.("載入排程失敗（schema 落後，將退避重試）", {
+            error: err?.message || String(err),
+            backoffMs: SCHEMA_BACKOFF_MS,
+          });
+          schemaErrorLogged = true;
+        }
+        schemaBackoffTimer = setTimeout(() => {
+          schemaBackoffTimer = null;
+          if (!stopped) void scheduleAll();
+        }, SCHEMA_BACKOFF_MS);
+        return;
+      }
       schedLogger?.warn?.("載入排程失敗", { error: err?.message || String(err) });
       return;
     }
@@ -110,6 +142,7 @@ function startExternalSync() {
   const scheduler = createFixedScheduler({
     logger: externalSyncLogger,
     loadJobs: async () => {
+      const features = await licenseService.getEffectiveLicensedFeatures();
       const rows = await db.query(
         `SELECT event_type, push_mode, push_time, push_interval_seconds
          FROM active_external_sync_configs
@@ -122,6 +155,8 @@ function startExternalSync() {
       const byTime = new Map();
 
       for (const row of rows) {
+        if (!isExportEventTypeLicensed(features, row.event_type)) continue;
+
         if (String(row.push_mode ?? "").trim().toLowerCase() === PUSH_MODE_REALTIME) {
           const intervalSeconds = clampPushIntervalSeconds(row.push_interval_seconds);
           const eventType = row.event_type;
@@ -186,8 +221,9 @@ function startRecordExport() {
   const scheduler = createFixedScheduler({
     logger: recordExportLogger,
     loadJobs: async () => {
+      const features = await licenseService.getEffectiveLicensedFeatures();
       const rules = await db.query(
-        `SELECT id, export_time, schedule_freq, schedule_day, export_interval_seconds
+        `SELECT id, event_type, export_time, schedule_freq, schedule_day, export_interval_seconds
          FROM active_record_export_rules WHERE enabled = TRUE ORDER BY id ASC`,
         [],
       );
@@ -195,6 +231,8 @@ function startRecordExport() {
 
       const byKey = new Map();
       for (const rule of rules) {
+        if (!isExportEventTypeLicensed(features, rule.event_type)) continue;
+
         const freq = normalizeScheduleFreq(rule.schedule_freq) || "daily";
         if (freq === "interval") {
           const intervalSeconds = clampExportIntervalSeconds(rule.export_interval_seconds);

@@ -17,10 +17,28 @@ const schedulerCore = createDailyLocalScheduler({
   runOnStart: false,
 });
 
+let schedulerHandle = null;
+
 function startScheduler() {
-  return schedulerCore.startScheduler();
+  if (!runtimeConfigService.getIsapiTimeSync().enabled) {
+    stopScheduler();
+    return null;
+  }
+  if (schedulerHandle?.stop) {
+    schedulerHandle.stop();
+  }
+  schedulerHandle = schedulerCore.startScheduler();
+  return schedulerHandle;
+}
+
+function stopScheduler() {
+  if (schedulerHandle?.stop) {
+    schedulerHandle.stop();
+    schedulerHandle = null;
+  }
 }
 
 module.exports = {
   startScheduler,
+  stopScheduler,
 };

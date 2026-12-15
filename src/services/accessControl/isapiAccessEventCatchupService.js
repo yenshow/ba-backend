@@ -35,12 +35,26 @@ const MAX_CATCHUP_SPAN = 300;
 const MAX_CATCHUP_ROUNDS = 5;
 /** 跨設備補收同時執行上限（即時寫入不走此閘） */
 const CATCHUP_MAX_CONCURRENT = 4;
+/** 實機多半拒 beginSerialNo=0；送查下限為 1 */
+const MIN_BEGIN_SERIAL_NO = 1;
+/** 同類 WARN 節流（每設備） */
+const WARN_THROTTLE_MS = 10 * 60 * 1000;
 /** @type {Map<number, {hintSerialNo: number|null, heartbeat: boolean, timer: ReturnType<typeof setTimeout>|null}>} */
 const pendingCatchups = new Map();
+/** @type {Map<string, number>} */
+const lastWarnAtByKey = new Map();
 
 let catchupInflight = 0;
 /** @type {Array<() => void>} */
 const catchupWaitQueue = [];
+
+function warnThrottled(key, message, meta) {
+  const now = Date.now();
+  const prev = lastWarnAtByKey.get(key) || 0;
+  if (now - prev < WARN_THROTTLE_MS) return;
+  lastWarnAtByKey.set(key, now);
+  logger.warn(message, meta);
+}
 
 async function primeAccessEventCatchup(deviceId) {
   const id = Number(deviceId);
@@ -75,7 +89,7 @@ function protocolPlaceholderTimes() {
   };
 }
 
-async function fetchBySerial(client, { beginSerialNo, endSerialNo }) {
+async function fetchBySerial(client, { deviceId, beginSerialNo, endSerialNo }) {
   const base = {
     beginSerialNo,
     endSerialNo,
@@ -88,7 +102,8 @@ async function fetchBySerial(client, { beginSerialNo, endSerialNo }) {
   } catch (error) {
     if (error.code === ACS_EVENT_INCOMPLETE) throw error;
     const placeholder = protocolPlaceholderTimes();
-    logger.warn("AcsEvent 序號查詢失敗，改送協議佔位時間重試", {
+    warnThrottled(`serial-query:${deviceId}`, "AcsEvent 序號查詢失敗，改送協議佔位時間重試", {
+      deviceId,
       beginSerialNo,
       endSerialNo,
       error: error?.message || String(error),
@@ -137,7 +152,11 @@ async function ingestCatchupSpan(
   client,
   { deviceId, deviceIp, beginSerialNo, endSerialNo },
 ) {
-  const items = await fetchBySerial(client, { beginSerialNo, endSerialNo });
+  const items = await fetchBySerial(client, {
+    deviceId,
+    beginSerialNo,
+    endSerialNo,
+  });
   let inserted = 0;
   let maxSerialInBatch = null;
   for (const item of items) {
@@ -171,9 +190,10 @@ async function runCatchup({ deviceId, deviceIp, hintSerialNo, heartbeat }) {
   const { client } = await accessControlService.getDeviceAndClient(deviceId);
 
   // 新設備或設備送出較低的新序號時，先回掃該 hint 前一批。
+  // 實機拒 beginSerialNo=0（badJsonContent），送查一律 clamp >= 1。
   let beginSerialNo = hintSerialNo != null && (last == null || hintSerialNo < last)
-    ? Math.max(0, hintSerialNo - MAX_CATCHUP_SPAN + 1)
-    : (last ?? -1) + 1;
+    ? Math.max(MIN_BEGIN_SERIAL_NO, hintSerialNo - MAX_CATCHUP_SPAN + 1)
+    : Math.max(MIN_BEGIN_SERIAL_NO, (last ?? -1) + 1);
   let totalMatched = 0;
   let totalInserted = 0;
   let rounds = 0;
@@ -253,7 +273,10 @@ function scheduleAccessEventCatchup({ deviceId, deviceIp, hintSerialNo, heartbea
         return runCatchup({ deviceId, deviceIp, hintSerialNo, heartbeat });
       });
     } catch (error) {
-      logger.warn("門禁事件補齊失敗", { deviceId, error: error?.message || String(error) });
+      warnThrottled(`catchup-fail:${deviceId}`, "門禁事件補齊失敗", {
+        deviceId,
+        error: error?.message || String(error),
+      });
     } finally {
       pendingCatchups.delete(deviceId);
       if (pending.heartbeat || pending.hintSerialNo != null) {

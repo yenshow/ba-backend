@@ -32,8 +32,8 @@ const schedulerCore = createDailyLocalScheduler({
 
 function startAlertDailyRolloverScheduler() {
   if (!runtimeConfigService.getAlerts().dailyRolloverEnabled) {
-    rolloverLogger.info("警報日界線排程已停用");
-    return () => {};
+    stopAlertDailyRolloverScheduler();
+    return stopAlertDailyRolloverScheduler;
   }
 
   if (schedulerHandle?.stop) {

@@ -147,6 +147,7 @@ const start = async () => {
 };
 
 const stop = async () => {
+  const wasRunning = Boolean(server) || running;
   running = false;
   const s = server;
   server = null;
@@ -155,7 +156,9 @@ const stop = async () => {
     s.close(() => resolve());
     setTimeout(resolve, 1500);
   });
-  logger.info("701 LOG_BYPASS listener 已停止");
+  if (wasRunning) {
+    logger.info("701 LOG_BYPASS listener 已停止");
+  }
 };
 
 const reconcile = async ({ licensedFeatures } = {}) => {

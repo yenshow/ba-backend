@@ -71,15 +71,9 @@ const { auditContext } = require("./utils/auditContext");
 // 背景監控與 License Runtime
 const licenseRuntimeService = require("./services/license/licenseRuntimeService");
 
-// 備份排程
+// 備份排程（唯一平台恆啟；其餘背景排程由 licenseRuntime reconcile）
 const backupScheduler = require("./services/backup/backupScheduler");
-const isapiTimeSyncScheduler = require("./services/isapi/isapiTimeSyncScheduler");
-const externalIntegrationSchedulers = require("./services/externalIntegration/externalIntegrationSchedulers");
-const {
-  startAlertDailyRolloverScheduler,
-} = require("./services/alerts/alertRolloverScheduler");
 const alertLinkageService = require("./services/alerts/alertLinkageService");
-const isupListenService = require("./services/pda/isupListenService");
 
 const app = express();
 
@@ -347,11 +341,6 @@ async function startServer() {
     global.__backupSchedulerHandle = backupScheduler.startScheduler();
     global.__archivedPersonRevocations = require("./services/personnel/archivedPersonRevocation")
       .startArchivedPersonRevocations();
-    global.__isapiTimeSyncHandle = isapiTimeSyncScheduler.startScheduler();
-    serverLogger.info("ISAPI 設備校時排程已啟用（依 runtime 營運設定）");
-
-    global.__alertRolloverStop = startAlertDailyRolloverScheduler();
-    serverLogger.info("警報日界線排程已啟用（依 runtime 營運設定）");
 
     void alertLinkageService.resumePendingLinkageJobs().then((r) => {
       if (r?.openJobs > 0) {
@@ -359,12 +348,7 @@ async function startServer() {
       }
     });
 
-    global.__externalSyncHandle = externalIntegrationSchedulers.startExternalSync();
-    global.__recordExportHandle = externalIntegrationSchedulers.startRecordExport();
-
     global.__httpServer = httpServer;
-
-    isupListenService.start();
   } catch (error) {
     if (error && error.code === "EADDRINUSE") {
       serverLogger.error(
@@ -428,33 +412,11 @@ async function gracefulShutdown(signal) {
     await licenseRuntimeService.stopLicensedBackgroundServices();
     shutdownLogger.info("授權背景服務已停止");
 
-    isupListenService.stop();
-
-    if (typeof global.__alertRolloverStop === "function") {
-      global.__alertRolloverStop();
-      global.__alertRolloverStop = null;
-    }
-
     if (global.__backupSchedulerHandle?.stop) {
       global.__backupSchedulerHandle.stop();
       global.__backupSchedulerHandle = null;
     }
     global.__archivedPersonRevocations?.stop();
-
-    if (global.__isapiTimeSyncHandle?.stop) {
-      global.__isapiTimeSyncHandle.stop();
-      global.__isapiTimeSyncHandle = null;
-    }
-
-    if (global.__externalSyncHandle?.stop) {
-      global.__externalSyncHandle.stop();
-      global.__externalSyncHandle = null;
-    }
-
-    if (global.__recordExportHandle?.stop) {
-      global.__recordExportHandle.stop();
-      global.__recordExportHandle = null;
-    }
 
     websocketService.closeWebSocket();
 

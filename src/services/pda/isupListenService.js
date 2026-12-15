@@ -258,11 +258,10 @@ const spawnBridge = () => {
 
 const start = () => {
   if (!config.isup?.key) {
-    logger.warn("未設定 ISUP_KEY，略過 ISUP 掃碼監聽");
-    return;
+    return { started: false, reason: "no_key" };
   }
   if (child || restartTimer) {
-    return;
+    return { started: false, reason: "already_running" };
   }
   stopping = false;
   logger.info("啟動 ISUP 掃碼監聽", {
@@ -271,6 +270,7 @@ const start = () => {
     advertiseIp: config.isup.advertiseIp,
   });
   spawnBridge();
+  return { started: true };
 };
 
 const stop = () => {

@@ -30,17 +30,27 @@ function requireNonEmpty(value, name) {
 function requireTimeHHmm(value, name) {
   const v = String(value ?? "").trim();
   if (!/^\d{2}:\d{2}$/.test(v)) {
-    throwApiError(C.VALIDATION_CUSTOM, `${name} 格式必須為 HH:mm`, { statusCode: 400 });
+    throwApiError(C.VALIDATION_CUSTOM, `${name} 格式必須為 HH:mm`, {
+      statusCode: 400,
+    });
   }
   return v;
 }
 
 function normalizeOutputFormat(raw) {
-  return String(raw ?? "").trim().toLowerCase() === "txt" ? "txt" : "csv";
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase() === "txt"
+    ? "txt"
+    : "csv";
 }
 
 function normalizeStorageType(raw) {
-  return String(raw ?? "").trim().toLowerCase() === "sftp" ? "sftp" : "local";
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase() === "sftp"
+    ? "sftp"
+    : "local";
 }
 
 function defaultDelimiterForFormat(outputFormat) {
@@ -54,10 +64,14 @@ function normalizeColumnDelimiter(raw, outputFormat) {
   let s = String(raw);
   if (s.trim() === "\\t") s = "\t";
   if (s.length < 1 || s.length > 4) {
-    throwApiError(C.VALIDATION_CUSTOM, "欄位分隔符長度須為 1–4 個字元", { statusCode: 400 });
+    throwApiError(C.VALIDATION_CUSTOM, "欄位分隔符長度須為 1–4 個字元", {
+      statusCode: 400,
+    });
   }
   if (/[\r\n]/.test(s)) {
-    throwApiError(C.VALIDATION_CUSTOM, "欄位分隔符不可包含換行", { statusCode: 400 });
+    throwApiError(C.VALIDATION_CUSTOM, "欄位分隔符不可包含換行", {
+      statusCode: 400,
+    });
   }
   return s;
 }
@@ -67,27 +81,40 @@ function normalizeIncludeHeader(raw) {
 }
 
 function buildExportContent(events, fields, adapter, rule) {
-  const delimiter = normalizeColumnDelimiter(rule.column_delimiter, rule.output_format);
+  const delimiter = normalizeColumnDelimiter(
+    rule.column_delimiter,
+    rule.output_format,
+  );
   const delimiterChars = [...delimiter];
   const escapeCell = (value) => {
     const cell = String(value ?? "");
-    return /["\r\n]/.test(cell) || delimiterChars.some((char) => cell.includes(char))
+    return /["\r\n]/.test(cell) ||
+      delimiterChars.some((char) => cell.includes(char))
       ? `"${cell.replaceAll('"', '""')}"`
       : cell;
   };
   const headers = fields.map((field) =>
-    escapeCell(field.headerLabel || adapter.getFieldByKey(field.fieldKey)?.label || field.fieldKey),
+    escapeCell(
+      field.headerLabel ||
+        adapter.getFieldByKey(field.fieldKey)?.label ||
+        field.fieldKey,
+    ),
   );
   const includeHeader = normalizeIncludeHeader(rule.include_header);
   let content =
-    normalizeOutputFormat(rule.output_format) === "csv" && delimiter === "," ? CSV_BOM : "";
+    normalizeOutputFormat(rule.output_format) === "csv" && delimiter === ","
+      ? CSV_BOM
+      : "";
   if (includeHeader) {
     content += headers.join(delimiter) + "\n";
   }
   for (const event of events) {
-    content += fields
-      .map((field) => escapeCell(adapter.mapValue(event, field.fieldKey, field)))
-      .join(delimiter) + "\n";
+    content +=
+      fields
+        .map((field) =>
+          escapeCell(adapter.mapValue(event, field.fieldKey, field)),
+        )
+        .join(delimiter) + "\n";
   }
   return content;
 }
@@ -98,7 +125,9 @@ function parseFilterJson(raw) {
   if (typeof raw === "string") {
     try {
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
     } catch {
       return {};
     }
@@ -203,14 +232,21 @@ function validateRulePayload(payload, options = {}) {
   const adapter = getAdapter(eventType);
 
   const name = requireNonEmpty(payload.name, "規則名稱");
-  const filenamePrefix = requireNonEmpty(payload.filenamePrefix, "檔案名稱前綴");
+  const filenamePrefix = requireNonEmpty(
+    payload.filenamePrefix,
+    "檔案名稱前綴",
+  );
   const dateFormat = requireNonEmpty(payload.dateFormat, "檔名日期格式");
   const timeFormat = requireNonEmpty(payload.timeFormat, "檔名時間格式");
   const scheduleFreq = normalizeScheduleFreq(payload.scheduleFreq ?? "daily");
   if (!scheduleFreq) {
-    throwApiError(C.VALIDATION_CUSTOM, "排程頻率必須為 daily／weekly／monthly／interval", {
-      statusCode: 400,
-    });
+    throwApiError(
+      C.VALIDATION_CUSTOM,
+      "排程頻率必須為 daily／weekly／monthly／interval",
+      {
+        statusCode: 400,
+      },
+    );
   }
   const exportTime =
     scheduleFreq === "interval"
@@ -231,10 +267,15 @@ function validateRulePayload(payload, options = {}) {
   if (scheduleFreq === "interval") {
     const n = Number(payload.exportIntervalSeconds);
     if (!Number.isFinite(n)) {
-      throwApiError(C.VALIDATION_CUSTOM, "間隔轉存須指定間隔秒數", { statusCode: 400 });
+      throwApiError(C.VALIDATION_CUSTOM, "間隔轉存須指定間隔秒數", {
+        statusCode: 400,
+      });
     }
     const sec = Math.trunc(n);
-    if (sec < MIN_EXPORT_INTERVAL_SECONDS || sec > MAX_EXPORT_INTERVAL_SECONDS) {
+    if (
+      sec < MIN_EXPORT_INTERVAL_SECONDS ||
+      sec > MAX_EXPORT_INTERVAL_SECONDS
+    ) {
       throwApiError(
         C.VALIDATION_CUSTOM,
         `間隔須為 ${MIN_EXPORT_INTERVAL_SECONDS}–${MAX_EXPORT_INTERVAL_SECONDS} 秒（1 分鐘～24 小時）`,
@@ -244,7 +285,10 @@ function validateRulePayload(payload, options = {}) {
     exportIntervalSeconds = sec;
   }
   const outputFormat = normalizeOutputFormat(payload.outputFormat);
-  const columnDelimiter = normalizeColumnDelimiter(payload.columnDelimiter, outputFormat);
+  const columnDelimiter = normalizeColumnDelimiter(
+    payload.columnDelimiter,
+    outputFormat,
+  );
   const includeHeader = normalizeIncludeHeader(payload.includeHeader);
   const storageType = normalizeStorageType(payload.storageType);
 
@@ -258,13 +302,17 @@ function validateRulePayload(payload, options = {}) {
 
   const fields = Array.isArray(payload.fields) ? payload.fields : [];
   if (fields.length === 0) {
-    throwApiError(C.VALIDATION_CUSTOM, "內容至少需選擇一個欄位", { statusCode: 400 });
+    throwApiError(C.VALIDATION_CUSTOM, "內容至少需選擇一個欄位", {
+      statusCode: 400,
+    });
   }
   for (const f of fields) {
     const fieldKey = String(f?.fieldKey ?? "").trim();
     const catalog = adapter.getFieldByKey(fieldKey);
     if (!catalog) {
-      throwApiError(C.VALIDATION_CUSTOM, `不支援的欄位: ${fieldKey}`, { statusCode: 400 });
+      throwApiError(C.VALIDATION_CUSTOM, `不支援的欄位: ${fieldKey}`, {
+        statusCode: 400,
+      });
     }
     requireNonEmpty(f?.headerLabel, `欄位「${catalog.label}」輸出表頭`);
     if (catalog.requiresFormat) {
@@ -272,7 +320,10 @@ function validateRulePayload(payload, options = {}) {
     }
   }
 
-  const localDir = storageType === "local" ? requireNonEmpty(payload.localDir, "儲存路徑") : "";
+  const localDir =
+    storageType === "local"
+      ? requireNonEmpty(payload.localDir, "儲存路徑")
+      : "";
   const sftpPasswordRaw =
     storageType === "sftp" ? String(payload?.sftp?.password ?? "").trim() : "";
   const sftp =
@@ -288,8 +339,13 @@ function validateRulePayload(payload, options = {}) {
   if (sftp && !isUpdate && !sftp.password) {
     throwApiError(C.VALIDATION_CUSTOM, "SFTP 密碼為必填", { statusCode: 400 });
   }
-  if (sftp && (!Number.isFinite(sftp.port) || sftp.port < 1 || sftp.port > 65535)) {
-    throwApiError(C.VALIDATION_CUSTOM, "SFTP Port 必須為 1–65535", { statusCode: 400 });
+  if (
+    sftp &&
+    (!Number.isFinite(sftp.port) || sftp.port < 1 || sftp.port > 65535)
+  ) {
+    throwApiError(C.VALIDATION_CUSTOM, "SFTP Port 必須為 1–65535", {
+      statusCode: 400,
+    });
   }
 
   return {
@@ -351,7 +407,9 @@ async function upsertRule(ruleId, payload) {
       normalized.storageType,
       normalized.storageType === "local" ? normalized.localDir : null,
       normalized.storageType === "sftp" ? normalized.sftp.host : null,
-      normalized.storageType === "sftp" ? Math.trunc(normalized.sftp.port) : null,
+      normalized.storageType === "sftp"
+        ? Math.trunc(normalized.sftp.port)
+        : null,
       normalized.storageType === "sftp" ? normalized.sftp.username : null,
       normalized.storageType === "sftp" ? sftpPasswordEnc : null,
       normalized.storageType === "sftp" ? normalized.sftp.remoteDir : null,
@@ -391,11 +449,17 @@ async function upsertRule(ruleId, payload) {
       throwApiError(C.INTERNAL_ERROR, "儲存規則失敗", { statusCode: 500 });
     }
 
-    await replaceFieldMappings(q, "recordExport", id, normalized.fields.map((field) => ({
-      fieldKey: String(field.fieldKey).trim(),
-      label: field.headerLabel != null ? String(field.headerLabel).trim() : null,
-      format: field.format != null ? String(field.format).trim() : null,
-    })));
+    await replaceFieldMappings(
+      q,
+      "recordExport",
+      id,
+      normalized.fields.map((field) => ({
+        fieldKey: String(field.fieldKey).trim(),
+        label:
+          field.headerLabel != null ? String(field.headerLabel).trim() : null,
+        format: field.format != null ? String(field.format).trim() : null,
+      })),
+    );
 
     return { id };
   });
@@ -404,7 +468,10 @@ async function upsertRule(ruleId, payload) {
 async function deleteRule(ruleId) {
   const id = Number(ruleId);
   if (!Number.isFinite(id) || id <= 0) return;
-  await db.query("UPDATE record_export_rules SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE WHERE id = ? AND archived_at IS NULL", [id]);
+  await db.query(
+    "UPDATE record_export_rules SET archived_at = CURRENT_TIMESTAMP, enabled = FALSE WHERE id = ? AND archived_at IS NULL",
+    [id],
+  );
 }
 
 function buildExportFilename(rule, now) {
@@ -480,9 +547,10 @@ async function getRuleSftpPassword(ruleId) {
 }
 
 async function runRecordExportRule(ruleId) {
-  const rules = await db.query("SELECT * FROM active_record_export_rules WHERE id = ? LIMIT 1", [
-    ruleId,
-  ]);
+  const rules = await db.query(
+    "SELECT * FROM active_record_export_rules WHERE id = ? LIMIT 1",
+    [ruleId],
+  );
   const rule = rules?.[0];
   if (!rule || !rule.enabled) return { skipped: true };
 
@@ -493,7 +561,10 @@ async function runRecordExportRule(ruleId) {
       "SELECT group_id FROM record_export_rule_groups WHERE rule_id = ?",
       [ruleId],
     );
-    filter = { ...filter, groupIds: (groupRows || []).map((r) => r.group_id).filter(Boolean) };
+    filter = {
+      ...filter,
+      groupIds: (groupRows || []).map((r) => r.group_id).filter(Boolean),
+    };
   }
 
   const fieldRows = await db.query(
@@ -506,7 +577,9 @@ async function runRecordExportRule(ruleId) {
     format: r.format ?? "",
   }));
   if (fieldConfigs.length === 0) {
-    throwApiError(C.VALIDATION_CUSTOM, "規則未設定任何輸出欄位", { statusCode: 400 });
+    throwApiError(C.VALIDATION_CUSTOM, "規則未設定任何輸出欄位", {
+      statusCode: 400,
+    });
   }
 
   const now = new Date();
@@ -535,22 +608,29 @@ async function runRecordExportRule(ruleId) {
       });
     }, null);
 
-    const content = buildExportContent(events, fieldConfigs, adapter, rule);
-    const filename = buildExportFilename(rule, now);
-
+    const rowCount = events?.length ?? 0;
     let filePath = "";
-    if (rule.storage_type === "sftp") {
-      const password = await getRuleSftpPassword(ruleId);
-      filePath = await writeRuleOutputSftp(rule, filename, content, password);
-    } else {
-      filePath = await writeRuleOutputLocal(rule, filename, content);
+    if (rowCount > 0) {
+      const content = buildExportContent(events, fieldConfigs, adapter, rule);
+      const filename = buildExportFilename(rule, now);
+      if (rule.storage_type === "sftp") {
+        const password = await getRuleSftpPassword(ruleId);
+        filePath = await writeRuleOutputSftp(rule, filename, content, password);
+      } else {
+        filePath = await writeRuleOutputLocal(rule, filename, content);
+      }
     }
 
     await db.query(
       "UPDATE record_export_run_logs SET finished_at = ?, success = TRUE, row_count = ?, file_paths = ?::TEXT[], error_message = NULL WHERE id = ?",
-      [new Date(), events.length, [filePath], logId],
+      [new Date(), rowCount, filePath ? [filePath] : [], logId],
     );
-    return { ok: true, rowCount: events.length, filePath };
+    return {
+      ok: true,
+      skippedEmpty: rowCount === 0,
+      rowCount,
+      filePath,
+    };
   } catch (err) {
     await db.query(
       "UPDATE record_export_run_logs SET finished_at = ?, success = FALSE, error_message = ? WHERE id = ?",

@@ -498,29 +498,32 @@ async function runDelivery(eventType, query) {
         sourceKind: cursorSource.sourceKind ?? null,
       };
     }
-    if (dataRows.length) {
-      if (!cursor) throw new Error("外庫對接批次缺少游標");
-      const target = {
-        dbType: cfg.db_type,
-        host: cfg.host,
-        port: cfg.port,
-        database: cfg.database_name,
-      };
-      conn = await connectExternalDb({
-        ...target, username: cfg.username, password: decryptSecret(cfg.password_enc),
-      });
-      await query(
-        "UPDATE external_sync_run_logs SET pending_delivery = $2::jsonb, row_count = $3 WHERE id = $1",
-        [logId, {
-          target: { ...target, table: cfg.target_table },
-          fromCursor: {
-            timestamp: cfg.cursor_ts_text, id: cfg.cursor_event_id, sourceKind: cfg.cursor_source_kind,
-          },
-          cursor,
-        }, dataRows.length],
-      );
-      await insertRows(conn, cfg.target_table, columns, dataRows);
+    if (dataRows.length === 0) {
+      // 無紀錄：不連外庫、不寫入目標表；若有讀到來源列仍推進游標。
+      await completeDelivery(query, logId, 0, cursor);
+      return { ok: true, skippedEmpty: true, eventType, rowCount: 0 };
     }
+    if (!cursor) throw new Error("外庫對接批次缺少游標");
+    const target = {
+      dbType: cfg.db_type,
+      host: cfg.host,
+      port: cfg.port,
+      database: cfg.database_name,
+    };
+    conn = await connectExternalDb({
+      ...target, username: cfg.username, password: decryptSecret(cfg.password_enc),
+    });
+    await query(
+      "UPDATE external_sync_run_logs SET pending_delivery = $2::jsonb, row_count = $3 WHERE id = $1",
+      [logId, {
+        target: { ...target, table: cfg.target_table },
+        fromCursor: {
+          timestamp: cfg.cursor_ts_text, id: cfg.cursor_event_id, sourceKind: cfg.cursor_source_kind,
+        },
+        cursor,
+      }, dataRows.length],
+    );
+    await insertRows(conn, cfg.target_table, columns, dataRows);
     await completeDelivery(query, logId, dataRows.length, cursor);
     return { ok: true, eventType, rowCount: dataRows.length };
   } catch (err) {

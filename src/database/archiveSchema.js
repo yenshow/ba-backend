@@ -52,6 +52,8 @@ const identityUniquenessMigration = "active_identity_uniqueness_v1";
 const activeUsersPasswordFlagMigration = "active_users_password_flag_v1";
 const activeExternalSyncCursorMigration = "active_external_sync_cursor_v1";
 const activeRecordExportHeaderMigration = "active_record_export_header_v1";
+/** 底表加 export_interval_seconds 後重建 view（PG 不會自動納入 SELECT * 展開欄） */
+const activeRecordExportIntervalMigration = "active_record_export_interval_v1";
 
 const parentConditions = {
   locations: "EXISTS (SELECT 1 FROM public.active_zones z WHERE z.id = locations.zone_id)",
@@ -469,6 +471,17 @@ async function ensureArchiveSchema(pool) {
           WITH LOCAL CHECK OPTION;
       `);
       await markMigration(client, activeRecordExportHeaderMigration);
+    }
+
+    if (!applied.has(activeRecordExportIntervalMigration)) {
+      // PostgreSQL 展開 VIEW 的 SELECT * 後，不會自動納入原表新增的欄位。
+      await client.query(`
+        CREATE OR REPLACE VIEW public.active_record_export_rules AS
+          SELECT public.record_export_rules.*
+          FROM public.record_export_rules WHERE archived_at IS NULL
+          WITH LOCAL CHECK OPTION;
+      `);
+      await markMigration(client, activeRecordExportIntervalMigration);
     }
 
     await client.query("COMMIT");
