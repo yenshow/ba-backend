@@ -1,5 +1,6 @@
 /**
  * 設備串流服務（以 deviceId 驅動，透過 MediaMTX 提供 WebRTC）
+ * 火災檢測可另開 variant=thermal（熱成像 RTSP path）。
  */
 const deviceService = require("./deviceService");
 const mediaMTXService = require("../communication/mediaMTXService");
@@ -8,15 +9,15 @@ const mediaMTXConfigSyncService = require("../communication/mediaMTXConfigSyncSe
 const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 const licenseQuotaService = require("../license/licenseQuotaService");
+const {
+  resolveCameraRtspUrl,
+  isThermalStreamVariant,
+} = require("../../utils/cameraRtsp");
 
-// 同一台攝影機同時被多視窗/多分割要求 start 時，合併成單次啟動，避免並發 addPath 造成連續 reload
-const startInFlightByDeviceId = new Map();
+const startInFlightByKey = new Map();
 
-/**
- * 取得攝影機設備（非 camera 類型拋錯）
- * @param {number} deviceId
- * @returns {Promise<{ device: object }>}
- */
+const streamKey = (deviceId, variant) => `${deviceId}:${variant}`;
+
 async function getCameraDevice(deviceId) {
   const { device } = await deviceService.getDeviceById(deviceId);
   const typeCode = (device.type_code || "").toLowerCase();
@@ -27,96 +28,104 @@ async function getCameraDevice(deviceId) {
 }
 
 /**
- * 取得攝影機的 rtsp_url（供 startStream 使用）
  * @param {number} deviceId
- * @returns {Promise<{ device: object, rtspUrl: string }>}
+ * @param {'visible'|'thermal'} [variant='visible']
  */
-async function getCameraRtspUrl(deviceId) {
+async function getCameraRtspUrl(deviceId, variant = "visible") {
   const { device } = await getCameraDevice(deviceId);
-  const raw = (device.config?.rtsp_url || "").trim();
-  const rtspUrl = raw.replace(/\r?\n/g, "").trim();
+  const rtspUrl = resolveCameraRtspUrl(device.config, variant);
   if (!rtspUrl || !rtspUrl.toLowerCase().startsWith("rtsp://")) {
-    throw createApiError(C.DEVICE_RTSP_URL_MISSING, "此攝影機未設定 rtsp_url，無法啟動 WebRTC 串流");
+    throw createApiError(
+      C.DEVICE_RTSP_URL_MISSING,
+      variant === "thermal"
+        ? "此攝影機未設定熱成像 RTSP（thermal_rtsp_url 或可由可見光 Channels/1xx 推導 2xx）"
+        : "此攝影機未設定 rtsp_url，無法啟動 WebRTC 串流",
+    );
   }
-  return { device, rtspUrl };
+  return { device, rtspUrl, variant };
 }
 
 /**
- * 啟動攝影機串流（MediaMTX add path）
- * @param {number} deviceId - 設備 ID
- * @returns {Promise<{ streamId: string, pathName: string, webrtcUrl: string, status: string }>}
+ * @param {number} deviceId
+ * @param {{ variant?: string }} [options]
  */
-async function startStream(deviceId) {
-  if (startInFlightByDeviceId.has(deviceId)) {
-    return await startInFlightByDeviceId.get(deviceId);
+async function startStream(deviceId, options = {}) {
+  const variant = isThermalStreamVariant(options.variant) ? "thermal" : "visible";
+  const key = streamKey(deviceId, variant);
+  if (startInFlightByKey.has(key)) {
+    return await startInFlightByKey.get(key);
   }
 
   const task = (async () => {
-  const { device, rtspUrl } = await getCameraRtspUrl(deviceId);
-  await licenseQuotaService.assertCameraStreamLicensed(device);
-  const pathName = mediaMTXService.pathNameFromDeviceId(deviceId);
-  // 若 path 已存在，直接回覆 running，避免重複 addPath 造成 MediaMTX 多次 reload
-  const playback = mediaMTXService.buildWebrtcPlayback(pathName);
+    const { device, rtspUrl } = await getCameraRtspUrl(deviceId, variant);
+    await licenseQuotaService.assertCameraStreamLicensed(device);
+    const pathName = mediaMTXService.pathNameFromDeviceId(deviceId, variant);
+    const playback = mediaMTXService.buildWebrtcPlayback(pathName);
 
-  const items = await mediaMTXService.listPaths();
-  if (items.some((p) => p.name === pathName)) {
-    logger.debug("攝影機串流已在運行中，略過重啟", { deviceId, deviceName: device.name, pathName });
+    const items = await mediaMTXService.listPaths();
+    if (items.some((p) => p.name === pathName)) {
+      logger.debug("攝影機串流已在運行中，略過重啟", {
+        deviceId,
+        deviceName: device.name,
+        pathName,
+        variant,
+      });
+      return {
+        streamId: pathName,
+        pathName,
+        variant,
+        webrtcUrl: playback.webrtcUrl,
+        webrtcPort: playback.webrtcPort,
+        status: "running",
+      };
+    }
+
+    await mediaMTXConfigSyncService.syncSingleCameraPath(deviceId, rtspUrl, {
+      variant,
+    });
+    logger.info("攝影機串流已同步（fallback）", {
+      deviceId,
+      deviceName: device.name,
+      pathName,
+      variant,
+    });
     return {
       streamId: pathName,
       pathName,
+      variant,
       webrtcUrl: playback.webrtcUrl,
       webrtcPort: playback.webrtcPort,
       status: "running",
     };
-  }
-
-  // 理論上 paths 會在「新增/更新攝影機」時即同步到 MediaMTX；
-  // 這裡保留容錯：若 path 不存在則補一次（避免現場因漏同步而 WHEP 400）
-  await mediaMTXConfigSyncService.syncSingleCameraPath(deviceId, rtspUrl);
-  logger.info("攝影機串流已同步（fallback）", { deviceId, deviceName: device.name, pathName });
-  return {
-    streamId: pathName,
-    pathName,
-    webrtcUrl: playback.webrtcUrl,
-    webrtcPort: playback.webrtcPort,
-    status: "running",
-  };
   })();
 
-  startInFlightByDeviceId.set(deviceId, task);
+  startInFlightByKey.set(key, task);
   try {
     return await task;
   } finally {
-    startInFlightByDeviceId.delete(deviceId);
+    startInFlightByKey.delete(key);
   }
 }
 
-/**
- * 停止攝影機串流（MediaMTX remove path）
- * @param {number} deviceId - 設備 ID
- */
-async function stopStream(deviceId) {
+async function stopStream(deviceId, options = {}) {
   await getCameraDevice(deviceId);
-  const pathName = mediaMTXService.pathNameFromDeviceId(deviceId);
-  // 統一作法：停止不移除 path，避免頻繁 config 變更造成 reload。
-  // sourceOnDemand 會在無人觀看後自動停止拉流；path 留著以支援多視窗穩定觀看。
-  logger.debug("停止串流：略過 removePath（保留 path）", { deviceId, pathName });
-  logger.info("攝影機串流已停止", { deviceId, pathName });
+  const variant = isThermalStreamVariant(options.variant) ? "thermal" : "visible";
+  const pathName = mediaMTXService.pathNameFromDeviceId(deviceId, variant);
+  logger.debug("停止串流：略過 removePath（保留 path）", { deviceId, pathName, variant });
+  logger.info("攝影機串流已停止", { deviceId, pathName, variant });
 }
 
-/**
- * 取得攝影機串流狀態（是否在 MediaMTX 中運行）
- * @param {number} deviceId - 設備 ID
- * @returns {Promise<{ streamId: string, webrtcUrl: string, status: 'running'|'stopped' }>}
- */
-async function getStreamStatus(deviceId) {
+async function getStreamStatus(deviceId, options = {}) {
   await getCameraDevice(deviceId);
-  const pathName = mediaMTXService.pathNameFromDeviceId(deviceId);
+  const variant = isThermalStreamVariant(options.variant) ? "thermal" : "visible";
+  const pathName = mediaMTXService.pathNameFromDeviceId(deviceId, variant);
   const playback = mediaMTXService.buildWebrtcPlayback(pathName);
   const items = await mediaMTXService.listPaths();
   const found = items.some((p) => p.name === pathName);
   return {
     streamId: pathName,
+    pathName,
+    variant,
     webrtcUrl: playback.webrtcUrl,
     webrtcPort: playback.webrtcPort,
     status: found ? "running" : "stopped",

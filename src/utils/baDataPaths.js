@@ -136,6 +136,7 @@ const UPLOADS_SUBDIRS = [
   "access-events",
   "face-contrast-events",
   "vehicle-events",
+  "thermal-alarms",
   "settings",
   "multimedia",
 ];

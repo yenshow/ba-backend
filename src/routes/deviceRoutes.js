@@ -208,7 +208,8 @@ router.post(
   validateIntegers("id"),
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id);
-    const result = await deviceStreamService.startStream(id);
+    const variant = req.query.variant || req.body?.variant;
+    const result = await deviceStreamService.startStream(id, { variant });
     res.sendSuccess(result);
   }),
 );
@@ -220,7 +221,8 @@ router.post(
   validateIntegers("id"),
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id);
-    await deviceStreamService.stopStream(id);
+    const variant = req.query.variant || req.body?.variant;
+    await deviceStreamService.stopStream(id, { variant });
     res.sendSuccess({ message: "串流已停止" });
   }),
 );
@@ -233,7 +235,8 @@ router.get(
   validateIntegers("id"),
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id);
-    const result = await deviceStreamService.getStreamStatus(id);
+    const variant = req.query.variant;
+    const result = await deviceStreamService.getStreamStatus(id, { variant });
     res.sendSuccess(result);
   }),
 );

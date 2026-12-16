@@ -77,9 +77,9 @@ const alertLinkageService = require("./services/alerts/alertLinkageService");
 
 const app = express();
 
-// 正式環境固定 trust proxy 1 hop（反向代理後限流 req.ip 正確）
+// 正式環境只信任同機 Nitro 的轉發資訊，區網設備直連時使用 socket 位址。
 if (config.isProduction) {
-  app.set("trust proxy", 1);
+  app.set("trust proxy", "loopback");
 }
 
 const { isOriginAllowed } = require("./utils/corsOrigin");
@@ -167,6 +167,11 @@ app.use("/api/data-archive", require("./routes/dataArchiveRoutes"));
 app.use("/api/license", licenseRoutes);
 app.use("/api/modules", moduleRegistryRoutes);
 app.use("/api/devices", deviceRoutes);
+app.use(
+  "/api/fire/thermal-events",
+  requireFeature("fire"),
+  require("./routes/thermalEventRoutes"),
+);
 mountSnapshotSystemRoutes(app, requireFeature);
 app.use("/api/environment", requireFeature("environment"), environmentRoutes);
 app.use("/api/energy", requireFeature("energy"), energyRoutes);

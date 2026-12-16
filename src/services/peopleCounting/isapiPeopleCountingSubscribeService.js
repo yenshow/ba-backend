@@ -14,6 +14,7 @@ const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
 const deviceService = require("../devices/deviceService");
 const { createIsapiClient } = require("../accessControl/isapiClient");
+const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
 const logger = require("../../utils/logger").createLogger(
   "ISAPI PeopleCounting Subscribe",
 );
@@ -159,20 +160,17 @@ async function getCameraSubscriptions() {
 
 async function getDeviceClient(deviceId) {
   const { device } = await deviceService.getDeviceById(deviceId);
-  if (
-    !device?.config?.host ||
-    !device?.config?.username ||
-    !device?.config?.password
-  ) {
+  const cfg = materializeDeviceConfig(device?.config || {}) || {};
+  if (!cfg.host || !cfg.username || !cfg.password) {
     throwApiError(
       C.PEOPLE_COUNTING_VALIDATION_FAILED,
       "攝影機連線設定不完整（缺少 host / username / password）",
     );
   }
-  const client = createIsapiClient(device.config, {
+  const client = createIsapiClient(cfg, {
     typeCode: device.type_code,
   });
-  return { device, client };
+  return { device: { ...device, config: cfg }, client };
 }
 
 function subKey(sub) {

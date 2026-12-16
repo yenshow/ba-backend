@@ -21,12 +21,18 @@ const PROFILES = [
     label: "車牌 ANPR",
     service: require("../vehicleAccess/isapiVehicleSubscribeService"),
   },
+  {
+    key: "thermal_tma",
+    label: "火災檢測 TMA",
+    service: require("../thermal/isapiThermalSubscribeService"),
+  },
 ];
 
 const PROFILE_FEATURE_KEYS = {
   access_control: ["people_counting", "roll_call"],
   people_counting: ["people_counting"],
   vehicle_anpr: ["vehicle_access"],
+  thermal_tma: ["surveillance"],
 };
 
 const profileFeatureKeys = (profile) => {

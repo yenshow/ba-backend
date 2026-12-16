@@ -24,14 +24,20 @@ const {
 
 // ── 現場參數 ─────────────────────────────────────────────────────
 const SCRIPT_CONFIG = {
-  host: "192.168.2.31",
+  host: "192.168.2.115",
   port: 80,
   username: "admin",
   password: "Aa83124007",
   /** "all"（門禁／讀卡機）| "list"（PeopleCounting／人臉攝影機） */
   subscribeMode: "all",
   channelId: 1,
-  eventTypes: ["faceCapture", "AccessControllerEvent"],
+  eventTypes: [
+    "faceCapture",
+    "AccessControllerEvent",
+    "TMPA",
+    "smokeDetection",
+    "smoking",
+  ],
   heartbeat: null,
   xmlNs: "http://www.isapi.org/ver20/XMLSchema",
   maxParts: 40,
@@ -327,7 +333,9 @@ const dumpRecentAcsEvents = async (client) => {
       .sort((a, b) => {
         const timeA = Date.parse(a.time || a.dateTime) || 0;
         const timeB = Date.parse(b.time || b.dateTime) || 0;
-        return timeB - timeA || (Number(b.serialNo) || 0) - (Number(a.serialNo) || 0);
+        return (
+          timeB - timeA || (Number(b.serialNo) || 0) - (Number(a.serialNo) || 0)
+        );
       })
       .slice(0, limit)
       .map((item) => ({
@@ -584,7 +592,9 @@ main().catch((err) => {
   const message = err?.message || String(err);
   console.error("[ISAPI Probe] failed:", message);
   if (/\bdeployExceedMax\b/i.test(message)) {
-    console.error("[ISAPI Probe] 設備的即時訂閱名額已滿。上方 AcsEvent 歷史摘要仍可用來確認 mask。");
+    console.error(
+      "[ISAPI Probe] 設備的即時訂閱名額已滿。上方 AcsEvent 歷史摘要仍可用來確認 mask。",
+    );
   }
   if (/HTTP 500/.test(message) && CONFIG.subscribeMode === "list") {
     console.error(

@@ -7,6 +7,9 @@ const config = require("../../config");
 const logger = require("../../utils/logger").createLogger("MediaMTX");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError } = require("../../utils/apiErrors");
+const {
+  pathNameFromDeviceId: pathNameFromDeviceIdUtil,
+} = require("../../utils/cameraRtsp");
 
 const API_BASE = (config.mediaMTX?.apiBaseUrl ?? "http://127.0.0.1:9997").replace(/\/$/, "");
 const TIMEOUT_MS = config.mediaMTX?.timeoutMs ?? 10000;
@@ -46,10 +49,11 @@ const apiErrMsg = (err) =>
 
 /**
  * @param {number} deviceId
+ * @param {'visible'|'thermal'} [variant='visible']
  * @returns {string}
  */
-function pathNameFromDeviceId(deviceId) {
-  return `device-${deviceId}`;
+function pathNameFromDeviceId(deviceId, variant = "visible") {
+  return pathNameFromDeviceIdUtil(deviceId, variant);
 }
 
 /**

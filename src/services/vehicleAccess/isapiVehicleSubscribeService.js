@@ -4,6 +4,7 @@
  */
 const deviceService = require("../devices/deviceService");
 const { createIsapiClient } = require("../accessControl/isapiClient");
+const { materializeDeviceConfig } = require("../../utils/deviceConfigCrypto");
 const logger = require("../../utils/logger").createLogger(
   "ISAPI Vehicle Subscribe",
 );
@@ -88,16 +89,13 @@ async function getDeviceIdsToSubscribe() {
 
 async function getDeviceClient(deviceId) {
   const { device } = await deviceService.getDeviceById(deviceId);
-  if (
-    !device?.config?.host ||
-    !device?.config?.username ||
-    !device?.config?.password
-  ) {
+  const cfg = materializeDeviceConfig(device?.config || {}) || {};
+  if (!cfg.host || !cfg.username || !cfg.password) {
     throw new Error("攝影機連線設定不完整");
   }
   return {
-    device,
-    client: createIsapiClient(device.config, { typeCode: device.type_code }),
+    device: { ...device, config: cfg },
+    client: createIsapiClient(cfg, { typeCode: device.type_code }),
   };
 }
 

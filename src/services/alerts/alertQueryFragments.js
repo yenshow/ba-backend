@@ -27,31 +27,44 @@ const LOCATION_ALERT_SOURCES_SQL = [
   .map((source) => `'${source}'`)
   .join(", ");
 
+/** 測溫鍵 tma:{deviceId}:{regionId} → 設備列（須先確認數字，避免 di:ch:0 等鍵 cast 爆掉） */
+const TMA_DEVICE_ID_SQL = `(CASE
+        WHEN a.dimension_key LIKE 'tma:%'
+         AND split_part(a.dimension_key, ':', 2) ~ '^[0-9]+$'
+        THEN split_part(a.dimension_key, ':', 2)::integer
+        ELSE NULL
+      END)`;
+
 const ENRICHMENT_CASES = `
       CASE 
         WHEN ${ENERGY_STATION_ALERT_SQL} THEN NULL
         WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.type_code
+        WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(d_tma.type_code, d_system.type_code)
         WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN d_system.type_code
         ELSE NULL
       END as device_type_code,
       CASE 
         WHEN ${ENERGY_STATION_ALERT_SQL} THEN '能源管理（契約容量）'
         WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.name
+        WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(l.name, d_tma.name)
         WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN l.name
         ELSE NULL
       END as source_name,
       CASE
         WHEN ${ENERGY_STATION_ALERT_SQL} THEN NULL
         WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.name
+        WHEN a.dimension_key LIKE 'tma:%' THEN d_tma.name
         ELSE NULL
       END as device_name,
       CASE 
+        WHEN a.dimension_key LIKE 'tma:%' THEN z.name
         WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN z.name 
         ELSE NULL 
       END as zone_name,
       CASE 
         WHEN ${ENERGY_STATION_ALERT_SQL} THEN NULL
         WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.config
+        WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(d_tma.config, d_system.config)
         WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN d_system.config
         ELSE NULL
       END as device_config`;
@@ -67,29 +80,36 @@ const ENRICHMENT_JOINS = `
     LEFT JOIN zones z ON l.zone_id = z.id
     LEFT JOIN devices d_system
       ON (ls.system_config->'device_ids'->>0) IS NOT NULL
-     AND (ls.system_config->'device_ids'->>0)::integer = d_system.id`;
+     AND (ls.system_config->'device_ids'->>0)::integer = d_system.id
+    LEFT JOIN devices d_tma
+      ON ${TMA_DEVICE_ID_SQL} IS NOT NULL
+     AND d_tma.id = ${TMA_DEVICE_ID_SQL}`;
 
 /** backup 不含 device_name（與既有 ALERT_BACKUP_SELECT 對齊） */
 const BACKUP_ENRICHMENT_CASES = `
     CASE 
       WHEN ${ENERGY_STATION_ALERT_SQL} THEN NULL
       WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.type_code
+      WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(d_tma.type_code, d_system.type_code)
       WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN d_system.type_code
       ELSE NULL
     END as device_type_code,
     CASE 
       WHEN ${ENERGY_STATION_ALERT_SQL} THEN '能源管理（契約容量）'
       WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.name
+      WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(l.name, d_tma.name)
       WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN l.name
       ELSE NULL
     END as source_name,
     CASE 
+      WHEN a.dimension_key LIKE 'tma:%' THEN z.name
       WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN z.name 
       ELSE NULL 
     END as zone_name,
     CASE 
       WHEN ${ENERGY_STATION_ALERT_SQL} THEN NULL
       WHEN a.source IN (${DEVICE_SCOPED_ALERT_SOURCES_SQL}) THEN d.config
+      WHEN a.dimension_key LIKE 'tma:%' THEN COALESCE(d_tma.config, d_system.config)
       WHEN a.source IN (${LOCATION_ALERT_SOURCES_SQL}) THEN d_system.config
       ELSE NULL
     END as device_config`;

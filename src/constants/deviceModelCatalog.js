@@ -460,6 +460,21 @@ const DEVICE_MODEL_CATALOG = [
     typeCode: "camera",
     categoryCode: "surveillance_8mp",
   },
+  {
+    name: "YS-2TD1217-3/QA",
+    typeCode: "camera",
+    categoryCode: "fire_detection",
+    description:
+      "雙光譜熱成像火災檢測攝影機（ISAPI TMA 測溫警報；監看預設可見光子碼流 H.264）",
+    config: {
+      // 主碼流 101 常為 H.265，瀏覽器 WHEP 無法播；102 子碼流多為 H.264
+      rtsp_url_template:
+        "rtsp://{username}:{password}@{ip}:554/Streaming/Channels/102",
+      isapi_event_types: ["TMA"],
+      thermal_channel_id: 2,
+      visible_channel_id: 1,
+    },
+  },
 ];
 
 function listDeviceModels() {

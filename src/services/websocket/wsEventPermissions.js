@@ -20,6 +20,7 @@ const EVENT_PERMISSION_CODES = {
   "yscp:event:acs": "system.people_counting",
   "yscp:event:vehicle": "system.vehicle_access",
   "vehicle-access:isapi-camera:event": "system.vehicle_access",
+  "thermal:tma:event": "system.fire",
   "elevator:runtime:update": "system.elevator",
   "ladder-sdk:event": "system.elevator",
   "monitoring:device:status": "system.equipment_management",

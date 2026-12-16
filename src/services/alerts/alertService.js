@@ -442,12 +442,13 @@ async function getAlerts(filters = {}) {
       where += " AND a.status = ?";
       filterParams.push(status);
     }
+    // TIMESTAMP（無時區）欄位：ISO Z 參數須以 timestamptz 比較，否則下午列會被「今天」誤濾
     if (start_date) {
-      where += ` AND a.${timeFieldCol} >= ?`;
+      where += ` AND a.${timeFieldCol} >= ?::timestamptz`;
       filterParams.push(start_date);
     }
     if (end_date) {
-      where += ` AND a.${timeFieldCol} <= ?`;
+      where += ` AND a.${timeFieldCol} <= ?::timestamptz`;
       filterParams.push(end_date);
     }
     let query = buildAlertSelectQuery("list", { includeCursor: hasAfterUpdatedAt }) + where;
@@ -611,12 +612,20 @@ async function createAlert(alertData) {
     );
 
     if (ignoredAlert) {
-      // 如果警報已被忽視，不創建新警報（忽視功能：不再顯示相同來源和類型的警示）
-      alertLogger.debug(
-        `[alertService] 警報已被忽視，不創建新警報: source=${actualSource}, source_id=${source_id}, alert_type=${alert_type}`,
+      const isThermalTma =
+        origin === "thermal_tma" ||
+        String(resolvedDimensionKey || "").startsWith("tma:");
+      if (!isThermalTma) {
+        // 一般來源：當日忽視阻擋新建
+        alertLogger.debug(
+          `[alertService] 警報已被忽視，不創建新警報: source=${actualSource}, source_id=${source_id}, alert_type=${alert_type}`,
+        );
+        return enrichAlert(ignoredAlert);
+      }
+      // 測溫：當日忽視不阻擋、也不覆寫舊列 → 落下去 INSERT 新警報（一天可多筆）
+      alertLogger.info(
+        `[alertService] 測溫忽視後新建警報: source=${actualSource}, source_id=${source_id}, key=${resolvedDimensionKey}`,
       );
-      // 返回忽視的警報（不更新，保持忽視狀態）
-      return enrichAlert(ignoredAlert);
     }
 
     // 先查詢現有 active Incident（同 key）
@@ -1111,11 +1120,11 @@ async function getUnresolvedAlertCount(filters = {}) {
     }
     // 支持時間範圍篩選（預設 created_at；可用 time_field=updated_at 改為更新時間）
     if (start_date) {
-      query += ` AND ${timeFieldCol} >= ?`;
+      query += ` AND ${timeFieldCol} >= ?::timestamptz`;
       params.push(start_date);
     }
     if (end_date) {
-      query += ` AND ${timeFieldCol} <= ?`;
+      query += ` AND ${timeFieldCol} <= ?::timestamptz`;
       params.push(end_date);
     }
 

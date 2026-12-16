@@ -802,6 +802,19 @@ function emitEnergyReadingNew(data) {
   });
 }
 
+/** 火災檢測 TMPA／TMA：觸發 Central 即時串流跳窗（雙圖走 REST／警示紀錄） */
+function emitThermalTmaEvent(data) {
+  const ctx = data && typeof data === "object" ? data : {};
+  safeEmit(
+    "thermal:tma:event",
+    {
+      ...ctx,
+      timestamp: new Date().toISOString(),
+    },
+    { logMessage: `火災檢測 TMA device=${ctx.deviceId || ""}` },
+  );
+}
+
 function emitPdaScan(data) {
   safeEmit(
     "pda:scan",
@@ -837,6 +850,7 @@ module.exports = {
   emitLadderSdkEvent,
   emitElevatorRuntimeUpdate,
   emitVehicleAccessIsapiEvent,
+  emitThermalTmaEvent,
   emitYscpEvent,
   emitPermissionsUpdated,
   emitPdaScan,

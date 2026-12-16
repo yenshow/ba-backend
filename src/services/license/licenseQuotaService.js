@@ -16,6 +16,7 @@ const {
   CAMERA_CATEGORY_PEOPLE_COUNTING,
   CAMERA_CATEGORY_LICENSE_PLATE,
   CAMERA_CATEGORY_NVR,
+  CAMERA_CATEGORY_FIRE_DETECTION,
   CAMERA_SURVEILLANCE_CATEGORY_SET,
 } = require("../../constants/cameraModelCategories");
 const LOCATION_USAGE_SYSTEM_TYPES = [
@@ -73,6 +74,7 @@ const resolveQuotaFeature = ({
     const cat = normalizeCategoryCode(categoryCode);
     if (cat === CAMERA_CATEGORY_PEOPLE_COUNTING) return "people_counting";
     if (cat === CAMERA_CATEGORY_LICENSE_PLATE) return "vehicle_access";
+    if (cat === CAMERA_CATEGORY_FIRE_DETECTION) return "surveillance";
     if (CAMERA_SURVEILLANCE_CATEGORY_SET.has(cat)) return "surveillance";
     return null;
   }

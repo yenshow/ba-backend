@@ -30,7 +30,7 @@ const DEVICE_FEATURES = Object.freeze([
  */
 const ALERT_FEATURES = DEVICE_FEATURES;
 
-/** ISAPI 訂閱／設備校時相關 */
+/** ISAPI 訂閱／設備校時相關。火災檢測 TMA 不在此日排程，由 isapiSubscribeHub profile thermal_tma（feature surveillance）啟停。 */
 const ISAPI_FEATURES = Object.freeze([
   "people_counting",
   "roll_call",

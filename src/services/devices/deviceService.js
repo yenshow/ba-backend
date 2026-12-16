@@ -34,6 +34,25 @@ const {
 } = require("./deviceEnabledFilter");
 
 const deviceLogger = logger.createLogger("deviceService");
+const {
+  CAMERA_CATEGORY_FIRE_DETECTION,
+} = require("../../constants/cameraModelCategories");
+
+const isFireDetectionCategory = (categoryCode) =>
+  String(categoryCode || "").trim().toLowerCase() ===
+  CAMERA_CATEGORY_FIRE_DETECTION;
+
+function scheduleThermalSubscribeRefresh(reason) {
+  // thermal_tma 對應 feature=surveillance（見 isapiSubscribeHub.PROFILE_FEATURE_KEYS）
+  void require("../isapi/isapiSubscribeHub")
+    .refreshForFeature("surveillance")
+    .catch((error) => {
+      deviceLogger.warn("火災檢測訂閱刷新失敗", {
+        reason,
+        error: error?.message || String(error),
+      });
+    });
+}
 
 const {
   isSoyalLinkCategory,
@@ -661,11 +680,26 @@ async function createDevice(deviceData, userId) {
     // 攝影機：自動套用到 MediaMTX（立即更新 + 產生 generated 檔供下次啟動）
     try {
       if (String(deviceResult?.device?.type_code || "").toLowerCase() === "camera") {
-        const rtspUrl = String(deviceResult?.device?.config?.rtsp_url || "").trim();
-        if (rtspUrl) {
-          await mediaMTXConfigSyncService.syncSingleCameraPath(deviceResult.device.id, rtspUrl);
-          await mediaMTXConfigSyncService.generateConfigFile();
+        const cat = String(
+          deviceResult?.device?.model_category_code ||
+            deviceResult?.device?.model?.category_code ||
+            "",
+        );
+        if (cat === "fire_detection") {
+          await mediaMTXConfigSyncService.syncFireDetectionPaths(
+            deviceResult.device.id,
+            deviceResult.device.config,
+          );
+        } else {
+          const rtspUrl = String(deviceResult?.device?.config?.rtsp_url || "").trim();
+          if (rtspUrl) {
+            await mediaMTXConfigSyncService.syncSingleCameraPath(
+              deviceResult.device.id,
+              rtspUrl,
+            );
+          }
         }
+        await mediaMTXConfigSyncService.generateConfigFile();
       }
     } catch (e) {
       deviceLogger.warn("同步 MediaMTX 失敗（createDevice）", {
@@ -707,6 +741,13 @@ async function createDevice(deviceData, userId) {
       }
     }
 
+    if (
+      String(deviceResult?.device?.type_code || "") === "camera" &&
+      isFireDetectionCategory(deviceResult?.device?.model_category_code)
+    ) {
+      scheduleThermalSubscribeRefresh("createDevice");
+    }
+
     return { ...deviceResult, device: apiDevice };
   } catch (error) {
     rethrowIfApiError(error);
@@ -724,8 +765,17 @@ async function updateDevice(id, deviceData, userId) {
     const { name, model_id, description, type_code, enabled } = deviceData;
     let { config } = deviceData;
 
-    // 檢查設備是否存在
-    const existing = await db.query("SELECT * FROM active_devices WHERE id = ?", [id]);
+    // 檢查設備是否存在（帶型號分類，供火災檢測訂閱刷新判斷）
+    const existing = await db.query(
+      `
+      SELECT d.*, dm.category_code AS model_category_code
+      FROM active_devices d
+      LEFT JOIN device_models dm ON dm.id = d.model_id
+      WHERE d.id = ?
+      LIMIT 1
+      `,
+      [id],
+    );
     if (existing.length === 0) {
       throwApiError(C.DEVICE_NOT_FOUND, "設備不存在");
     }
@@ -1007,9 +1057,24 @@ async function updateDevice(id, deviceData, userId) {
     // 攝影機：若 rtsp_url 變更，立即同步到 MediaMTX + 更新 generated 檔
     try {
       if (String(updatedDevice?.device?.type_code || "").toLowerCase() === "camera") {
-        const rtspUrl = String(updatedDevice?.device?.config?.rtsp_url || "").trim();
-        if (rtspUrl) {
-          await mediaMTXConfigSyncService.syncSingleCameraPath(updatedDevice.device.id, rtspUrl);
+        const cat = String(
+          updatedDevice?.device?.model_category_code ||
+            updatedDevice?.device?.model?.category_code ||
+            "",
+        );
+        if (cat === "fire_detection") {
+          await mediaMTXConfigSyncService.syncFireDetectionPaths(
+            updatedDevice.device.id,
+            updatedDevice.device.config,
+          );
+        } else {
+          const rtspUrl = String(updatedDevice?.device?.config?.rtsp_url || "").trim();
+          if (rtspUrl) {
+            await mediaMTXConfigSyncService.syncSingleCameraPath(
+              updatedDevice.device.id,
+              rtspUrl,
+            );
+          }
         }
         await mediaMTXConfigSyncService.generateConfigFile();
       }
@@ -1074,6 +1139,15 @@ async function updateDevice(id, deviceData, userId) {
       }
     }
 
+    if (
+      (String(updatedDevice?.device?.type_code || "") === "camera" &&
+        isFireDetectionCategory(updatedDevice?.device?.model_category_code)) ||
+      (String(existingDevice?.type_code || "") === "camera" &&
+        isFireDetectionCategory(existingDevice?.model_category_code))
+    ) {
+      scheduleThermalSubscribeRefresh("updateDevice");
+    }
+
     return { ...updatedDevice, device: apiDevice };
   } catch (error) {
     rethrowIfApiError(error);
@@ -1092,8 +1166,9 @@ async function deleteDevice(id, userId = null) {
     // 檢查設備是否存在
     const devices = await db.query(
       `
-      SELECT d.id, d.type_code, d.config
+      SELECT d.id, d.type_code, d.config, dm.category_code AS model_category_code
       FROM active_devices d
+      LEFT JOIN device_models dm ON dm.id = d.model_id
       WHERE d.id = ?
       LIMIT 1
       `,
@@ -1104,6 +1179,8 @@ async function deleteDevice(id, userId = null) {
     }
 
     const isCamera = String(devices[0]?.type_code || "").toLowerCase() === "camera";
+    const isFireDetectionCamera =
+      isCamera && isFireDetectionCategory(devices[0]?.model_category_code);
     const isVideoIntercom = String(devices[0]?.type_code || "") === "video_intercom";
     const isAccessControl = String(devices[0]?.type_code || "") === "access_control";
 
@@ -1152,7 +1229,10 @@ async function deleteDevice(id, userId = null) {
       }
     }
 
-    // 推送 WebSocket 事件：設備刪除
+    if (isFireDetectionCamera) {
+      scheduleThermalSubscribeRefresh("deleteDevice");
+    }
+
     websocketService.emitDeviceDeleted({
       deviceId: id,
       userId,

@@ -18,6 +18,10 @@ const {
   getMediamtxDir,
   getMediamtxGeneratedConfigPath,
 } = require("../../utils/baDataPaths");
+const {
+  resolveCameraRtspUrl,
+  pathNameFromDeviceId,
+} = require("../../utils/cameraRtsp");
 
 const mediamtxDir = getMediamtxDir();
 const baseConfigPath = path.join(mediamtxDir, "mediamtx.yml");
@@ -75,33 +79,48 @@ const replacePathsBlock = (baseText, pathsYaml) => {
 const listCameraRtspItems = async () => {
   const rows = await db.query(
     `
-    SELECT d.id, d.config
+    SELECT d.id, d.config, dm.category_code
     FROM active_devices d
+    LEFT JOIN device_models dm ON dm.id = d.model_id
     WHERE LOWER(COALESCE(d.type_code, '')) = 'camera'
     ORDER BY d.id ASC
     `,
     []
   );
 
-  const items = (rows || [])
-    .map((r) => {
-      let cfg = r.config;
-      if (typeof cfg === "string") {
-        try {
-          cfg = JSON.parse(cfg);
-        } catch {
-          cfg = null;
-        }
+  const items = [];
+  for (const r of rows || []) {
+    let cfg = r.config;
+    if (typeof cfg === "string") {
+      try {
+        cfg = JSON.parse(cfg);
+      } catch {
+        cfg = null;
       }
-      const rtspUrl = toRtspUrl(cfg);
-      const deviceId = Number(r.id);
-      return {
+    }
+    const deviceId = Number(r.id);
+    if (!Number.isFinite(deviceId) || deviceId <= 0) continue;
+
+    const visibleUrl = resolveCameraRtspUrl(cfg, "visible") || toRtspUrl(cfg);
+    if (visibleUrl) {
+      items.push({
         deviceId,
-        pathName: mediaMTXService.pathNameFromDeviceId(deviceId),
-        rtspUrl,
-      };
-    })
-    .filter((x) => Number.isFinite(x.deviceId) && x.deviceId > 0 && Boolean(x.rtspUrl));
+        pathName: pathNameFromDeviceId(deviceId, "visible"),
+        rtspUrl: visibleUrl,
+      });
+    }
+
+    if (String(r.category_code || "") === "fire_detection") {
+      const thermalUrl = resolveCameraRtspUrl(cfg, "thermal");
+      if (thermalUrl) {
+        items.push({
+          deviceId,
+          pathName: pathNameFromDeviceId(deviceId, "thermal"),
+          rtspUrl: thermalUrl,
+        });
+      }
+    }
+  }
 
   return items;
 };
@@ -120,17 +139,34 @@ async function generateConfigFile() {
   return { pathsCount: items.length, generatedConfigPath };
 }
 
-async function syncSingleCameraPath(deviceId, rtspUrl) {
+/**
+ * @param {number} deviceId
+ * @param {string} rtspUrl
+ * @param {{ variant?: 'visible'|'thermal' }} [options]
+ */
+async function syncSingleCameraPath(deviceId, rtspUrl, options = {}) {
   const id = Number(deviceId);
   const url = String(rtspUrl || "").trim();
   if (!Number.isFinite(id) || id <= 0) return;
   if (!url || !url.toLowerCase().startsWith("rtsp://")) return;
-  const pathName = mediaMTXService.pathNameFromDeviceId(id);
+  const variant = options.variant === "thermal" ? "thermal" : "visible";
+  const pathName = mediaMTXService.pathNameFromDeviceId(id, variant);
   await mediaMTXService.addPath(pathName, url);
+}
+
+/** 火災檢測：可見光＋熱成像兩條 path */
+async function syncFireDetectionPaths(deviceId, config) {
+  const id = Number(deviceId);
+  if (!Number.isFinite(id) || id <= 0) return;
+  const visible = resolveCameraRtspUrl(config, "visible");
+  const thermal = resolveCameraRtspUrl(config, "thermal");
+  if (visible) await syncSingleCameraPath(id, visible, { variant: "visible" });
+  if (thermal) await syncSingleCameraPath(id, thermal, { variant: "thermal" });
 }
 
 module.exports = {
   generateConfigFile,
   syncSingleCameraPath,
+  syncFireDetectionPaths,
 };
 

@@ -499,6 +499,39 @@ async function initSchema() {
       module: "initSchema",
     });
 
+    // 火災檢測 TMPA／TMA 測溫事件（雙圖路徑；既有庫靠 schemaPatches.ensureIsapiThermalAlarmEventsTable）
+    await targetPool.query(`
+      CREATE TABLE IF NOT EXISTS isapi_thermal_alarm_events (
+        id BIGSERIAL PRIMARY KEY,
+        device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+        location_system_id INTEGER,
+        event_time TIMESTAMPTZ NOT NULL,
+        event_state VARCHAR(32) NOT NULL,
+        channel_id INTEGER,
+        channel_name VARCHAR(255),
+        region_id INTEGER,
+        curr_temperature DOUBLE PRECISION,
+        rule_temperature DOUBLE PRECISION,
+        rule_type VARCHAR(128),
+        picture_thermal_path TEXT,
+        picture_visible_path TEXT,
+        alert_id INTEGER,
+        payload JSONB,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    await targetPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_isapi_thermal_alarm_events_device_time
+      ON isapi_thermal_alarm_events(device_id, event_time DESC);
+    `);
+    await targetPool.query(`
+      CREATE INDEX IF NOT EXISTS idx_isapi_thermal_alarm_events_alert
+      ON isapi_thermal_alarm_events(alert_id);
+    `);
+    schemaLogger.info("isapi_thermal_alarm_events 表已建立", {
+      module: "initSchema",
+    });
+
     // 車輛進出過車記錄（YSCP 同步 + ISAPI ANPR 落地）
     await targetPool.query(`
       CREATE TABLE IF NOT EXISTS vehicle_passageway_logs (
