@@ -8,6 +8,7 @@ const asyncHandler = require("../utils/asyncHandler");
 const C = require("../utils/apiErrorCodes");
 const { throwApiError } = require("../utils/apiErrors");
 const logger = require("../utils/logger").createLogger("PDA Scan API");
+const { authenticate, requireAdmin } = require("../middleware/authMiddleware");
 
 const resolveAgentDeviceCode = (req) => {
   const requested = String(req.body?.deviceCode || req.query.deviceCode || "").trim();
@@ -24,7 +25,7 @@ const requireOnlineAgent = (deviceCode) => {
   }
 };
 
-router.get("/status", (req, res) => {
+router.get("/status", authenticate, requireAdmin, (req, res) => {
   const agents = pdaAgentService.listOnline();
   res.sendSuccess({
     ...isupListenService.getStatus(),
@@ -79,6 +80,8 @@ router.post(
 
 router.post(
   "/beep",
+  authenticate,
+  requireAdmin,
   asyncHandler(async (req, res) => {
     const deviceCode = resolveAgentDeviceCode(req);
     requireOnlineAgent(deviceCode);
@@ -101,6 +104,8 @@ router.post(
 
 router.post(
   "/beep/stop",
+  authenticate,
+  requireAdmin,
   asyncHandler(async (req, res) => {
     const deviceCode = resolveAgentDeviceCode(req);
     requireOnlineAgent(deviceCode);
@@ -115,6 +120,8 @@ router.post(
 
 router.get(
   "/scans",
+  authenticate,
+  requireAdmin,
   asyncHandler(async (req, res) => {
     const rows = await pdaScanService.listRecentScans({
       deviceCode: req.query.deviceCode,

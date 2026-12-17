@@ -103,13 +103,9 @@ async function authenticateUploadRead(req, res, next) {
       .toLowerCase();
     if (rel.startsWith("multimedia/")) {
       const licenseService = require("../services/license/licenseService");
-      const license = await licenseService.getLicenseState();
-      const openAll = license?.activationMethod === "open_all";
-      const enabled =
-        openAll ||
-        (Array.isArray(license?.features) &&
-          license.features.includes("multimedia"));
-      if (enabled) return next();
+      if (await licenseService.isRuntimeFeatureLicensed("multimedia")) {
+        return next();
+      }
       return sendAuthFailure(
         res,
         403,
@@ -315,6 +311,7 @@ const requirePlateUpsert = () => async (req, res, next) => {
 };
 
 module.exports = {
+  authenticateToken,
   authenticate,
   authenticateUploadRead,
   requireAdmin,

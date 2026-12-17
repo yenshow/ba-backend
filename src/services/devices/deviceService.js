@@ -11,6 +11,7 @@ const {
 const websocketService = require("../websocket/websocketService");
 const licenseQuotaService = require("../license/licenseQuotaService");
 const mediaMTXConfigSyncService = require("../communication/mediaMTXConfigSyncService");
+const mediaMTXService = require("../communication/mediaMTXService");
 const logger = require("../../utils/logger");
 const C = require("../../utils/apiErrorCodes");
 const { throwApiError, causeDetails } = require("../../utils/apiErrors");
@@ -534,19 +535,12 @@ async function createDevice(deviceData, userId) {
       applySoyalLinkFlagFromModel(config, modelCategoryCode);
     }
 
-    const { featureKey } = licenseQuotaService.applyQuotaFeatureToConfig({
+    const { featureKey } = licenseQuotaService.resolveDeviceQuotaFeature({
       typeCode,
       categoryCode: modelCategoryCode,
       modelConfig,
       deviceConfig: config,
     });
-    if (featureKey) {
-      await licenseQuotaService.assertDeviceWriteQuota({
-        featureKey,
-        deviceConfig: config,
-        modelConfig,
-      });
-    }
 
     // 驗證配置
     validateDeviceConfig(config, typeCode);
@@ -660,17 +654,22 @@ async function createDevice(deviceData, userId) {
       ? parseEnabledFlag(enabled, true)
       : true;
     const sealedConfig = sealDeviceConfigForStorage(config);
-    const result = await db.query(
-      "INSERT INTO devices (name, type_code, model_id, description, config, enabled, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-      [
-        name.trim(),
-        typeCode,
-        model_id,
-        description || null,
-        stringifyConfig(sealedConfig),
-        enabledFlag,
-        userId || null,
-      ],
+    // 額度檢查與 INSERT 在同一額度範圍鎖內，避免並行建立超過上限
+    const result = await licenseQuotaService.runWithDeviceQuota(
+      { featureKey, deviceConfig: config, modelConfig },
+      () =>
+        db.query(
+          "INSERT INTO devices (name, type_code, model_id, description, config, enabled, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+          [
+            name.trim(),
+            typeCode,
+            model_id,
+            description || null,
+            stringifyConfig(sealedConfig),
+            enabledFlag,
+            userId || null,
+          ],
+        ),
     );
 
     // 取得建立的設備
@@ -846,6 +845,9 @@ async function updateDevice(id, deviceData, userId) {
       params.push(parseEnabledFlag(enabled, true));
     }
 
+    /** config 變更時的額度檢查參數；與 UPDATE 同一額度範圍鎖內執行 */
+    let quotaCheck = null;
+
     if (config !== undefined) {
       // 取得當前或新的類型代碼
       const typeCode =
@@ -887,20 +889,18 @@ async function updateDevice(id, deviceData, userId) {
         applySoyalLinkFlagFromModel(config, modelCategoryCode);
       }
 
-      const { featureKey } = licenseQuotaService.applyQuotaFeatureToConfig({
+      const { featureKey } = licenseQuotaService.resolveDeviceQuotaFeature({
         typeCode,
         categoryCode: modelCategoryCode,
         modelConfig,
         deviceConfig: config,
       });
-      if (featureKey) {
-        await licenseQuotaService.assertDeviceWriteQuota({
-          featureKey,
-          deviceConfig: config,
-          modelConfig,
-          excludeDeviceId: id,
-        });
-      }
+      quotaCheck = {
+        featureKey,
+        deviceConfig: config,
+        modelConfig,
+        excludeDeviceId: id,
+      };
 
       // 驗證配置
       validateDeviceConfig(config, typeCode);
@@ -1044,9 +1044,11 @@ async function updateDevice(id, deviceData, userId) {
 
     params.push(id);
 
-    await db.query(
-      `UPDATE active_devices SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      params,
+    await licenseQuotaService.runWithDeviceQuota(quotaCheck || {}, () =>
+      db.query(
+        `UPDATE active_devices SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        params,
+      ),
     );
 
     invalidateDeviceLoggingConfig(id);
@@ -1192,17 +1194,19 @@ async function deleteDevice(id, userId = null) {
     invalidateDeviceLoggingConfig(id);
     await reconcileAfterDeviceEnabledChange(id, false, userId);
 
-    // 攝影機：刪除後更新 generated 檔（runtime 不主動 removePath，避免 reload）
-    try {
-      if (isCamera) {
-        await mediaMTXConfigSyncService.generateConfigFile();
+    if (isCamera) {
+      const results = await Promise.allSettled([
+        mediaMTXConfigSyncService.generateConfigFile(),
+        mediaMTXService.removeDevicePaths(id, { isNvr: parseConfig(devices[0].config)?.is_nvr === true }),
+      ]);
+      for (const result of results) {
+        if (result.status !== "rejected") continue;
+        deviceLogger.warn("同步 MediaMTX 失敗（deleteDevice）", {
+          deviceId: id,
+          error: result.reason?.message || String(result.reason),
+          module: "deviceService",
+        });
       }
-    } catch (e) {
-      deviceLogger.warn("同步 MediaMTX 失敗（deleteDevice）", {
-        deviceId: id,
-        error: e?.message || String(e),
-        module: "deviceService",
-      });
     }
 
     if (isAccessControl) {

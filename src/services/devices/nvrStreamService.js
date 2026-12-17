@@ -10,7 +10,7 @@ const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 
 const PLAYBACK_TTL_MS = 30 * 60 * 1000;
-/** @type {Map<string, { pathName: string, nvrId: number, expiresAt: number, timer: NodeJS.Timeout }>} */
+/** @type {Map<string, { pathName: string, nvrId: number, userId: number, expiresAt: number, timer: NodeJS.Timeout | null, stopping?: Promise<void> }>} */
 const playbackSessions = new Map();
 const liveStartInFlight = new Map();
 
@@ -182,7 +182,7 @@ function buildDownloadFilename(nvrId, body) {
   return sanitizeDownloadFilename(`nvr-${nvrId}-ch-${trackId}-${startStamp}`);
 }
 
-async function startPlayback(nvrId, body) {
+async function startPlayback(nvrId, body, userId) {
   const device = await getNvrDevice(nvrId);
   const conn = nvrIsapiService.resolveNvrConnection(device.config);
   const playbackURI = nvrIsapiService.resolvePlaybackUri(conn, body || {});
@@ -208,6 +208,7 @@ async function startPlayback(nvrId, body) {
   playbackSessions.set(sessionId, {
     pathName,
     nvrId,
+    userId,
     expiresAt,
     timer: null,
   });
@@ -230,7 +231,12 @@ async function startPlayback(nvrId, body) {
   };
 }
 
-async function stopPlayback(nvrId, sessionId) {
+function isPlaybackSessionOwner(nvrId, sessionId, userId) {
+  const session = playbackSessions.get(sessionId);
+  return session?.nvrId === nvrId && session.userId === userId && !session.stopping && session.expiresAt > Date.now();
+}
+
+async function stopPlayback(nvrId, sessionId, userId) {
   const sid = String(sessionId || "").trim();
   if (!sid) {
     throw createApiError(
@@ -239,14 +245,24 @@ async function stopPlayback(nvrId, sessionId) {
     );
   }
   const session = playbackSessions.get(sid);
-  const pathName =
-    session && session.nvrId === Number(nvrId)
-      ? session.pathName
-      : pathNamePlayback(nvrId, sid);
-  if (session?.timer) clearTimeout(session.timer);
-  playbackSessions.delete(sid);
-  await mediaMTXService.removePath(pathName);
-  logger.info("NVR 回放已停止", { nvrId, sessionId: sid, pathName });
+  if (session && (session.nvrId !== Number(nvrId) ||
+      (userId != null && session.userId !== userId))) {
+    throw createApiError(C.DEVICE_NVR_PLAYBACK_SESSION_NOT_FOUND, "找不到此使用者的回放工作階段");
+  }
+  if (session) {
+    session.stopping ??= (async () => {
+      try {
+        await mediaMTXService.removePath(session.pathName);
+      } catch (error) {
+        session.stopping = undefined;
+        throw error;
+      }
+      if (session.timer) clearTimeout(session.timer);
+      playbackSessions.delete(sid);
+      logger.info("NVR 回放已停止", { nvrId, sessionId: sid, pathName: session.pathName });
+    })();
+    await session.stopping;
+  }
   return { message: "回放已停止", sessionId: sid };
 }
 
@@ -267,6 +283,7 @@ module.exports = {
   searchRecordings,
   listCalendarDays,
   startPlayback,
+  isPlaybackSessionOwner,
   stopPlayback,
   downloadRecording,
   pathNameLive,

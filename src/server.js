@@ -159,6 +159,7 @@ app.use(
 // 受保護上傳讀取（需登入；img 可用 ?access_token=）
 app.use("/api/uploads", uploadRoutes);
 app.use("/api/pda", pdaScanRoutes);
+app.use("/api/media", require("./routes/mediaRoutes"));
 
 // 註冊路由：業務模組寫入以 requirePermission + requireFeature；平台管理以 requireAdmin
 app.use("/api/modbus", modbusRoutes);
@@ -305,6 +306,13 @@ async function startServer() {
       }
     } catch (error) {
       serverLogger.warn("標記中斷同步 job 失敗（略過）", {
+        error: error?.message || String(error),
+      });
+    }
+    try {
+      await require("./services/license/licenseStore").purgeLegacyKeys();
+    } catch (error) {
+      serverLogger.warn("清除舊版授權設定失敗（略過）", {
         error: error?.message || String(error),
       });
     }

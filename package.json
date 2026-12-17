@@ -62,6 +62,7 @@
     "test:energy-reference-bill": "node tests/energy/energyReferenceBill.test.js",
     "test:modbus-io-modules": "node tests/unit/modbusIoModules.test.js",
     "test:security-schedule-arming": "node tests/unit/securityScheduleArming.test.js",
+    "test:license": "node --test tests/unit/licenseLedger.test.js tests/unit/licenseQuotaLock.test.js tests/unit/licenseRoutesAccess.test.js tests/unit/licenseStore.test.js tests/unit/licenseUsage.test.js",
     "test:alert-status-correctness": "node tests/alerts/alertStatusCorrectness.verify.js",
     "test:isapi-valid-payload": "node tests/accessControl/isapiValidPayload.test.js",
     "test:isapi-picture-binding": "node tests/accessControl/isapiPictureBinding.test.js",

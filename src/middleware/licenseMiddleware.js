@@ -13,11 +13,7 @@ function requireFeature(featureKey) {
 
   return async (req, res, next) => {
     try {
-      const license = await licenseService.getLicenseState();
-      const enabled = Array.isArray(license.features)
-        && license.features.includes(featureKey);
-
-      if (enabled) return next();
+      if (await licenseService.isRuntimeFeatureLicensed(featureKey)) return next();
 
       return res.sendFailure(
         {

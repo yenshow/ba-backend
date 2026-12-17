@@ -3,6 +3,7 @@ const multer = require("multer");
 const path = require("path");
 const fs = require("fs");
 const settingsService = require("../services/platform/settingsService");
+const { isProtectedSettingKey } = require("../services/license/licenseStore");
 const {
 	authenticate,
 	requireAdmin,
@@ -22,6 +23,20 @@ const { getUploadsDir, resolveUploadFilePath } = require("../utils/baDataPaths")
 const routeLogger = logger.createLogger("settingsRoutes");
 
 const router = express.Router();
+
+/** 授權帳本與舊授權鍵不得經通用設定 API 寫入（僅能走 /api/license*） */
+const rejectProtectedSettingWrite = (req, res, next) => {
+	const key = req.params?.key ?? req.body?.key;
+	if (!isProtectedSettingKey(key)) return next();
+	return res.sendFailure(
+		{
+			code: C.PERMISSION_DENIED,
+			message: "此設定僅能透過授權 API 維護",
+			details: { key },
+		},
+		403,
+	);
+};
 
 /** 首頁外觀 key → system.home.settings.update；其餘仍僅 admin */
 const requireSettingWrite = (req, res, next) => {
@@ -89,7 +104,9 @@ const upload = multer({
  * 需要認證
  */
 router.get("/", authenticate, asyncHandler(async (req, res) => {
-	const settings = await settingsService.getAllSettings();
+	const settings = (await settingsService.getAllSettings()).filter(
+		(row) => !isProtectedSettingKey(row.key),
+	);
 	res.sendSuccess({ settings });
 }));
 
@@ -100,6 +117,16 @@ router.get("/", authenticate, asyncHandler(async (req, res) => {
  */
 router.get("/:key", authenticate, asyncHandler(async (req, res) => {
 	const { key } = req.params;
+	if (isProtectedSettingKey(key)) {
+		return res.sendFailure(
+			{
+				code: C.SETTINGS_KEY_NOT_FOUND,
+				message: `設定不存在: ${key}`,
+				details: { key },
+			},
+			404,
+		);
+	}
 	const isOptionalKey = isOptionalSettingReadKey(String(key));
 	const setting = await settingsService.getSettingByKey(key, {
 		throwIfNotFound: !isOptionalKey,
@@ -127,7 +154,9 @@ router.post("/batch", authenticate, asyncHandler(async (req, res) => {
 		);
 	}
 	
-	const settings = await settingsService.getSettingsByKeys(keys);
+	const settings = await settingsService.getSettingsByKeys(
+		keys.filter((key) => !isProtectedSettingKey(key)),
+	);
 	res.sendSuccess({ settings });
 }));
 
@@ -137,7 +166,7 @@ router.post("/batch", authenticate, asyncHandler(async (req, res) => {
  * Body: { value: "...", description?: "..." }
  * 需要管理員權限
  */
-router.put("/:key", authenticate, requireSettingWrite, validateRequired("value"), asyncHandler(async (req, res) => {
+router.put("/:key", authenticate, rejectProtectedSettingWrite, requireSettingWrite, validateRequired("value"), asyncHandler(async (req, res) => {
 	const { key } = req.params;
 	const { value, description } = req.body;
 	
@@ -177,6 +206,18 @@ router.post("/upload", authenticate, requireSettingWrite, upload.single("file"),
 		);
 	}
 	
+	if (isProtectedSettingKey(key)) {
+		fs.unlinkSync(req.file.path);
+		return res.sendFailure(
+			{
+				code: C.PERMISSION_DENIED,
+				message: "此設定僅能透過授權 API 維護",
+				details: { key },
+			},
+			403,
+		);
+	}
+
 	// 先刪除該 key 的舊有上傳檔案，避免孤兒檔案累積
 	const existingSetting = await settingsService.getSettingByKey(key);
 	if (existingSetting?.value?.startsWith?.("/uploads/settings/")) {
@@ -217,7 +258,7 @@ router.post("/upload", authenticate, requireSettingWrite, upload.single("file"),
  * DELETE /api/settings/:key
  * 需要管理員權限
  */
-router.delete("/:key", authenticate, requireSettingWrite, asyncHandler(async (req, res) => {
+router.delete("/:key", authenticate, rejectProtectedSettingWrite, requireSettingWrite, asyncHandler(async (req, res) => {
 	const { key } = req.params;
 	
 	// 先取得設定值，如果是檔案 URL，則刪除檔案

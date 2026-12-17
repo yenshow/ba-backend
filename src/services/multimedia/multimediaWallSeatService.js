@@ -5,7 +5,8 @@
  */
 const crypto = require("crypto");
 const db = require("../../database/db");
-const licenseService = require("../license/licenseService");
+const { getQuotaContext } = require("../license/licenseGate");
+const { withQuotaLock } = require("../license/licenseQuotaLock");
 const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 const { timingSafeEqualUtf8 } = require("../../utils/timingSafeEqual");
@@ -92,14 +93,6 @@ const purgeInactiveSeats = async () => {
   );
 };
 
-const resolveMaxDevices = (license) => {
-  const maxRaw = license?.quotas?.multimedia?.maxDevices;
-  if (maxRaw == null || maxRaw === "") return 0;
-  const max = Math.floor(Number(maxRaw));
-  if (!Number.isFinite(max) || max < 0) return 0;
-  return max;
-};
-
 const touchSeat = async (fingerprint, hostname) => {
   await db.query(
     `UPDATE multimedia_wall_seats
@@ -124,58 +117,54 @@ const activateSeat = async ({ fingerprint, hostname, seatToken } = {}) => {
 
   const presentedToken = normalizeHex64(seatToken);
   const host = normalizeHostname(hostname);
-  const license = await licenseService.getLicenseState();
-  const openAll = license?.activationMethod === "open_all";
+  const quota = await getQuotaContext();
 
-  await purgeInactiveSeats();
+  // 席次判斷、額度檢查與 INSERT 在同一額度範圍鎖內，避免並行啟用超過上限
+  return withQuotaLock("multimedia", async () => {
+    await purgeInactiveSeats();
 
-  const existing = await getSeatByFingerprint(fp);
-  if (existing && isSeatActive(existing)) {
-    if (tokenMatchesHash(presentedToken, existing.seat_token_hash)) {
-      await touchSeat(fp, host);
-      return { fingerprint: fp, seatToken: presentedToken, existing: true };
+    const existing = await getSeatByFingerprint(fp);
+    if (existing && isSeatActive(existing)) {
+      if (tokenMatchesHash(presentedToken, existing.seat_token_hash)) {
+        await touchSeat(fp, host);
+        return { fingerprint: fp, seatToken: presentedToken, existing: true };
+      }
+      throw createApiError(
+        C.FORBIDDEN,
+        "此牆面指紋已啟用；請於 Central「授權電腦」撤銷後再啟用，或使用原機憑證",
+        {
+          statusCode: 403,
+          details: { feature: "multimedia", fingerprint: fp },
+        },
+      );
     }
-    throw createApiError(
-      C.FORBIDDEN,
-      "此牆面指紋已啟用；請於 Central「授權電腦」撤銷後再啟用，或使用原機憑證",
-      {
-        statusCode: 403,
-        details: { feature: "multimedia", fingerprint: fp },
-      },
-    );
-  }
 
-  if (!openAll) {
-    const max = resolveMaxDevices(license);
-    const used = await countActiveSeats({
-      excludeFingerprint: existing ? fp : null,
-    });
-    if (used + 1 > max) {
-      throw createApiError(C.LICENSE_QUOTA_EXCEEDED, "已達到授權配額上限", {
-        statusCode: 403,
-        details: { feature: "multimedia", used, max },
+    if (!quota.openAll) {
+      const used = await countActiveSeats({
+        excludeFingerprint: existing ? fp : null,
       });
+      quota.assertWithin("multimedia", used + 1);
     }
-  }
 
-  const nextToken = issueSeatToken();
-  await db.query(
-    `INSERT INTO multimedia_wall_seats (
-       fingerprint, hostname, registered_at, last_seen_at, seat_token_hash
-     ) VALUES ($1, $2, NOW(), NOW(), $3)
-     ON CONFLICT (fingerprint) DO UPDATE
-       SET hostname = COALESCE(EXCLUDED.hostname, multimedia_wall_seats.hostname),
-           last_seen_at = NOW(),
-           registered_at = NOW(),
-           seat_token_hash = EXCLUDED.seat_token_hash`,
-    [fp, host, hashSeatToken(nextToken)],
-  );
+    const nextToken = issueSeatToken();
+    await db.query(
+      `INSERT INTO multimedia_wall_seats (
+         fingerprint, hostname, registered_at, last_seen_at, seat_token_hash
+       ) VALUES ($1, $2, NOW(), NOW(), $3)
+       ON CONFLICT (fingerprint) DO UPDATE
+         SET hostname = COALESCE(EXCLUDED.hostname, multimedia_wall_seats.hostname),
+             last_seen_at = NOW(),
+             registered_at = NOW(),
+             seat_token_hash = EXCLUDED.seat_token_hash`,
+      [fp, host, hashSeatToken(nextToken)],
+    );
 
-  return {
-    fingerprint: fp,
-    seatToken: nextToken,
-    existing: Boolean(existing),
-  };
+    return {
+      fingerprint: fp,
+      seatToken: nextToken,
+      existing: Boolean(existing),
+    };
+  });
 };
 
 /**

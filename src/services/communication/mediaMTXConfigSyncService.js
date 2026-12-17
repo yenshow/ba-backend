@@ -9,6 +9,7 @@
  */
 const path = require("path");
 const fs = require("fs");
+const config = require("../../config");
 const db = require("../../database/db");
 const mediaMTXService = require("./mediaMTXService");
 const logger = require("../../utils/logger").createLogger("MediaMTX Sync");
@@ -19,6 +20,7 @@ const {
   getMediamtxGeneratedConfigPath,
 } = require("../../utils/baDataPaths");
 const {
+  normalizeRtsp,
   resolveCameraRtspUrl,
   pathNameFromDeviceId,
 } = require("../../utils/cameraRtsp");
@@ -26,13 +28,6 @@ const {
 const mediamtxDir = getMediamtxDir();
 const baseConfigPath = path.join(mediamtxDir, "mediamtx.yml");
 const generatedConfigPath = getMediamtxGeneratedConfigPath();
-
-const toRtspUrl = (config) => {
-  if (!config) return "";
-  const raw = typeof config === "string" ? config : config.rtsp_url;
-  const v = String(raw || "").replace(/\r?\n/g, "").trim();
-  return v.toLowerCase().startsWith("rtsp://") ? v : "";
-};
 
 const yamlQuote = (v) => {
   const s = String(v ?? "");
@@ -51,16 +46,19 @@ const buildPathsYaml = (items) => {
   return lines.join("\n");
 };
 
-const LOCAL_API_ADDRESS_LINE = "apiAddress: 127.0.0.1:9997";
-
-/** Control API 只綁本機，避免產生檔沿用 `:9997`（所有介面）。 */
-const ensureLocalApiAddress = (text) => {
-  const source = String(text || "");
-  if (/^apiAddress:\s*127\.0\.0\.1:9997\s*$/m.test(source)) return source;
-  if (/^apiAddress:\s*\S+/m.test(source)) {
-    return source.replace(/^apiAddress:\s*\S[^\r\n]*/m, LOCAL_API_ADDRESS_LINE);
+const applyRuntimeSettings = (text) => {
+  const settings = {
+    apiAddress: `127.0.0.1:${config.mediaMTX.apiPort}`,
+    webrtcAddress: `127.0.0.1:${config.mediaMTX.webrtcPort}`,
+    authMethod: "http",
+    authHTTPAddress: `http://127.0.0.1:${config.server.port}/api/media/validate`,
+  };
+  for (const [key, value] of Object.entries(settings)) {
+    const line = `${key}: ${value}`;
+    const entry = new RegExp(`^${key}:[^\\r\\n]*`, "m");
+    text = entry.test(text) ? text.replace(entry, line) : `${line}\n${text}`;
   }
-  return `${LOCAL_API_ADDRESS_LINE}\n${source}`;
+  return text;
 };
 
 const replacePathsBlock = (baseText, pathsYaml) => {
@@ -101,8 +99,8 @@ const listCameraRtspItems = async () => {
     const deviceId = Number(r.id);
     if (!Number.isFinite(deviceId) || deviceId <= 0) continue;
 
-    const visibleUrl = resolveCameraRtspUrl(cfg, "visible") || toRtspUrl(cfg);
-    if (visibleUrl) {
+    const visibleUrl = typeof cfg === "string" ? normalizeRtsp(cfg) : resolveCameraRtspUrl(cfg);
+    if (visibleUrl.toLowerCase().startsWith("rtsp://")) {
       items.push({
         deviceId,
         pathName: pathNameFromDeviceId(deviceId, "visible"),
@@ -133,7 +131,7 @@ async function generateConfigFile() {
   const baseText = fs.readFileSync(baseConfigPath, "utf8");
   const items = await listCameraRtspItems();
   const pathsYaml = buildPathsYaml(items);
-  const nextText = ensureLocalApiAddress(replacePathsBlock(baseText, pathsYaml));
+  const nextText = applyRuntimeSettings(replacePathsBlock(baseText, pathsYaml));
   fs.writeFileSync(generatedConfigPath, nextText, "utf8");
   logger.info("已產生 mediamtx.generated.yml", { paths: items.length });
   return { pathsCount: items.length, generatedConfigPath };

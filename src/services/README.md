@@ -7,7 +7,7 @@
 | 資料夾 | 職責 |
 |--------|------|
 | `platform/` | `userService`、`settingsService`、`runtimeConfig*`（**不含** `moduleRegistry`；見 `src/access/registry.js`） |
-| `license/` | 授權狀態、配額、平台線上啟用、`effectiveFeaturesCache` |
+| `license/` | 授權帳本（`licenseLedger`／`licenseStore`／`licenseService`）、用量（`licenseUsage`）、閘門（`licenseGate`）、額度斷言（`licenseQuotaService`）、額度鎖（`licenseQuotaLock`）、Feature key 正規化（`licenseFeatureKeys`）、背景排程矩陣（`backgroundScheduleMatrix`）、`licenseRuntimeService`、平台線上啟用、`effectiveFeaturesCache` |
 | `location/` | 區域／地點／`location_systems`（多系統共用）、controller 綁定提取 |
 | `elevator/` | 電梯地點、運行態、樓層授權、梯控同步 job |
 | `ladderSdk/` | HCNetSDK 梯控／呼梯、卡號、佈防事件 |

@@ -334,7 +334,7 @@ router.post(
   validateIntegers("id"),
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id, 10);
-    const result = await nvrStreamService.startPlayback(id, req.body || {});
+    const result = await nvrStreamService.startPlayback(id, req.body || {}, req.user.id);
     res.sendSuccess(result);
   }),
 );
@@ -348,7 +348,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = parseInt(req.params.id, 10);
     const sessionId = req.body?.sessionId || req.body?.session_id;
-    const result = await nvrStreamService.stopPlayback(id, sessionId);
+    const result = await nvrStreamService.stopPlayback(id, sessionId, req.user.id);
     res.sendSuccess(result);
   }),
 );

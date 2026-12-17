@@ -54,6 +54,15 @@ const getEnv = (key, defaultValue) => {
   return process.env[key] || defaultValue;
 };
 
+const requirePort = (key, raw) => {
+  const value = String(raw).trim();
+  const port = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${key} 必須是 1 至 65535 的整數`);
+  }
+  return port;
+};
+
 /** 將 24h、7d、30m 等字串轉為毫秒 */
 const parseDurationToMs = (value, fallbackMs) => {
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -79,7 +88,7 @@ const parseDurationToMs = (value, fallbackMs) => {
  */
 const server = {
   host: getEnv("HOST", "0.0.0.0"),
-  port: toNumber(getEnv("PORT"), 4000),
+  port: requirePort("PORT", getEnv("PORT", "4000")),
   nodeEnv: getEnv("NODE_ENV", "development"),
 };
 
@@ -150,10 +159,12 @@ const rateLimit = {
  * CORS 配置
  */
 const cors = {
-  origins: (getEnv("CORS_ORIGINS", "http://localhost:3000") || "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter(Boolean),
+  origins: [
+    ...getEnv("CORS_ORIGINS", "http://localhost:3000").split(",").map((origin) => origin.trim()).filter(Boolean),
+    ...(isProduction ? [] : [3000, 3001].flatMap((port) =>
+      ["localhost", "127.0.0.1", "[::1]"].map((host) => `http://${host}:${port}`)
+    )),
+  ],
 };
 
 /**
@@ -232,11 +243,13 @@ const resolveLicenseDeploymentProfile = () => {
 
 /**
  * 授權配置
- * LICENSE_OPEN_ALL_FEATURES=true 時暫時開放所有功能（不檢查 system_settings 授權）
+ * LICENSE_OPEN_ALL_FEATURES=true 時暫時開放所有功能（不檢查授權帳本與額度）
  */
 const license = {
   openAllFeatures: toBoolean(getEnv("LICENSE_OPEN_ALL_FEATURES"), false),
   deploymentProfile: resolveLicenseDeploymentProfile(),
+  // 一點授權只用於一處：同一 Modbus 點位不可綁在兩個地點系統（開發／測試可設 false 放寬，放寬時池內去重只計一次）
+  pointExclusivity: toBoolean(getEnv("LICENSE_POINT_EXCLUSIVITY"), true),
   // 授權平台 API（線上啟用）Base URL，例如 https://api.yenshow.com/api/license
   platformApiBaseUrl: getEnv("LICENSE_PLATFORM_API_BASE_URL", ""),
   // 授權平台 API 逾時（毫秒）
@@ -270,7 +283,7 @@ const soyalEvents = {
 const mediaMtxPort = (portKey, legacyUrlKey, fallback) => {
   const fromPort = getEnv(portKey, "").trim();
   if (fromPort) {
-    return Math.min(65535, Math.max(1, toNumber(fromPort, fallback)));
+    return requirePort(portKey, fromPort);
   }
   const legacy = getEnv(legacyUrlKey, "").trim();
   if (legacy) {

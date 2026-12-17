@@ -455,16 +455,17 @@ async function updateDeviceModel(id, data, userId) {
       params.push(cc);
     }
 
-    if (category_code !== undefined || config !== undefined) {
-      await licenseQuotaService.assertModelQuotaReclass({
-        modelId: id,
-        typeCode: targetTypeCode,
-        existingCategoryCode: existingModel.category_code,
-        nextCategoryCode,
-        nextModelConfig:
-          config !== undefined ? config : existingModel.config,
-      });
-    }
+    const reclassCheck =
+      category_code !== undefined || config !== undefined
+        ? {
+            modelId: id,
+            typeCode: targetTypeCode,
+            existingCategoryCode: existingModel.category_code,
+            nextCategoryCode,
+            nextModelConfig:
+              config !== undefined ? config : existingModel.config,
+          }
+        : null;
 
     if (config !== undefined) {
       updates.push("config = ?");
@@ -477,10 +478,17 @@ async function updateDeviceModel(id, data, userId) {
 
     params.push(id);
 
-    await db.query(
-      `UPDATE active_device_models SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
-      params,
-    );
+    const writeModel = () =>
+      db.query(
+        `UPDATE active_device_models SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        params,
+      );
+    // 額度檢查與型號寫入在同一額度範圍鎖內
+    if (reclassCheck) {
+      await licenseQuotaService.runWithModelQuotaReclass(reclassCheck, writeModel);
+    } else {
+      await writeModel();
+    }
 
     const modelDevices = await db.query("SELECT id FROM devices WHERE model_id = ?", [
       id,

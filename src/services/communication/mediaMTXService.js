@@ -133,6 +133,24 @@ async function removePath(pathName) {
   });
 }
 
+async function removeDevicePaths(deviceId, { isNvr = false } = {}) {
+  const paths = [pathNameFromDeviceId(deviceId), pathNameFromDeviceId(deviceId, "thermal")];
+  if (isNvr) {
+    const prefix = `nvr-${deviceId}-`;
+    let pageCount = 1;
+    for (let page = 0; page < pageCount; page += 1) {
+      const { data } = await api.get("/v3/config/paths/list", { params: { page } });
+      pageCount = data.pageCount;
+      for (const item of data.items ?? []) {
+        if (typeof item.name === "string" && item.name.startsWith(prefix)) paths.push(item.name);
+      }
+    }
+  }
+  const results = await Promise.allSettled(paths.map(removePath));
+  const failures = results.filter((result) => result.status === "rejected");
+  if (failures.length) throw new AggregateError(failures.map((result) => result.reason), "部分影像路徑移除失敗");
+}
+
 /**
  * @returns {Promise<Array<{ name: string }>>}
  */
@@ -152,6 +170,7 @@ module.exports = {
   pathNameFromDeviceId,
   addPath,
   removePath,
+  removeDevicePaths,
   listPaths,
   buildWebrtcPlayback,
 };

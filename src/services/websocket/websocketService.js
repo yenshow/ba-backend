@@ -6,7 +6,7 @@
 const config = require("../../config");
 const logger = require("../../utils/logger");
 const { isOriginAllowed } = require("../../utils/corsOrigin");
-const userService = require("../platform/userService");
+const { authenticateToken } = require("../../middleware/authMiddleware");
 const permissionService = require("../../access/permissionService");
 const {
   SOCKET_CONNECT_TIMEOUT_MS,
@@ -111,6 +111,9 @@ function initializeWebSocket(httpServer) {
     : ["http://localhost:3000"];
 
   ioInstance = new Server(httpServer, {
+    allowRequest: (req, callback) => {
+      callback(null, isOriginAllowed(req.headers.origin, allowedOrigins));
+    },
     cors: {
       origin: (origin, callback) => {
         // 使用與 Express CORS 相同的邏輯
@@ -154,69 +157,35 @@ function initializeWebSocket(httpServer) {
     });
   };
 
+  // 裝置 namespace 各自驗證，本 middleware 只套用平台 namespace。
+  ioInstance.use(async (socket, next) => {
+    try {
+      const token = String(socket.handshake?.auth?.token || "").trim();
+      const { user, error } = await authenticateToken(token);
+      if (error || !user?.id) return next(new Error("WebSocket 認證失敗"));
+      const { codes } = await permissionService.getEffectivePermissionsForUser(user.id, user.role);
+      Object.assign(socket.data, {
+        userId: user.id,
+        role: user.role,
+        permissions: codes,
+      });
+      next();
+    } catch (error) {
+      wsLogger.warn("WebSocket 認證失敗", { error: error?.message || String(error) });
+      next(new Error("WebSocket 認證失敗"));
+    }
+  });
+
   ioInstance.on("connection", (socket) => {
-    ensureSessionLog(socket);
-
-    // 依 permissions 自動加入 rooms（不依賴 license；由後端驗證 token）
-    (async () => {
-      const session = ensureSessionLog(socket);
-      try {
-        const token = String(socket.handshake?.auth?.token || "").trim();
-        if (!token) {
-          session.permReady = true;
-          session.permissionCount = 0;
-          maybeLogSessionReady(socket);
-          return;
-        }
-
-        const decoded = userService.verifyToken(token);
-        if (!decoded?.id) {
-          session.permReady = true;
-          session.permissionCount = 0;
-          maybeLogSessionReady(socket);
-          return;
-        }
-
-        const versionCheck = await userService.verifyTokenVersion(decoded);
-        if (!versionCheck.ok) {
-          session.permReady = true;
-          session.permissionCount = 0;
-          maybeLogSessionReady(socket);
-          return;
-        }
-
-        const role = decoded.role || null;
-        const result = await permissionService.getEffectivePermissionsForUser(
-          decoded.id,
-          role,
-        );
-        const codes = Array.isArray(result?.codes) ? result.codes : [];
-
-        socket.data.userId = decoded.id;
-        socket.data.role = decoded.role;
-        socket.data.permissions = codes;
-        socket.join(`user:${decoded.id}`);
-
-        for (const code of codes) {
-          if (!code) continue;
-          socket.join(`${PERM_ROOM_PREFIX}${code}`);
-        }
-
-        session.userId = decoded.id;
-        session.role = decoded.role;
-        session.permissionCount = codes.length;
-        session.permReady = true;
-        maybeLogSessionReady(socket);
-      } catch (error) {
-        wsLogger.warn("permission rooms join 失敗", {
-          socketId: socket.id,
-          event: "ws:perm:join:error",
-          error: error?.message || String(error),
-        });
-        session.permReady = true;
-        maybeLogSessionReady(socket);
-      }
-    })();
+    const { userId, role, permissions } = socket.data;
+    socket.join([`user:${userId}`, ...permissions.map((code) => `${PERM_ROOM_PREFIX}${code}`)]);
+    if (role === "admin") socket.join("pda:admin");
+    Object.assign(ensureSessionLog(socket), {
+      userId,
+      role,
+      permissionCount: permissions.length,
+      permReady: true,
+    });
 
     // App 識別：client:hello 加入 app:central | app:construction
     socket.on("client:hello", (payload = {}) => {
@@ -822,7 +791,7 @@ function emitPdaScan(data) {
       ...data,
       timestamp: new Date().toISOString(),
     },
-    { logMessage: `PDA 掃碼 ${data?.device_code || ""}` },
+    { rooms: ["pda:admin"], logMessage: `PDA 掃碼 ${data?.device_code || ""}` },
   );
 }
 

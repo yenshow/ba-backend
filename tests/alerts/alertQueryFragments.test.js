@@ -47,7 +47,8 @@ describe("alertQueryFragments.buildAlertSelectQuery", () => {
   it("backup 省略 dimension_key／rule_id／ignored_by 欄位與 device_name", () => {
     const sql = buildAlertSelectQuery("backup");
     assertSharedJoins(sql);
-    assert.doesNotMatch(sql, /a\.dimension_key/);
+    assert.doesNotMatch(sql, /^\s+a\.dimension_key\s*,/m);
+    assert.match(sql, /LEFT JOIN devices d_tma/);
     assert.doesNotMatch(sql, /a\.rule_id,/);
     assert.doesNotMatch(sql, /a\.ignored_by,/);
     assert.doesNotMatch(sql, /as device_name/);

@@ -91,26 +91,34 @@ router.post("/:type/:id/restore", asyncHandler(async (req, res) => {
     if (!row) throwApiError(C.NOT_FOUND, "找不到封存資料");
 
     const quota = require("../services/license/licenseQuotaService");
+    const restoreRow = () =>
+      query(
+        `UPDATE ${table} SET archived_at = NULL WHERE id = ?
+       AND (${restorePrerequisites[table] || "TRUE"}) RETURNING id`,
+        [id],
+      );
+    let restored;
     if (table === "devices") {
       const [model] = await query("SELECT category_code, config FROM active_device_models WHERE id = ?", [row.model_id]);
       if (!model) throwApiError(C.CONFLICT, "請先還原設備型號");
-      const { featureKey } = quota.applyQuotaFeatureToConfig({
+      const { featureKey } = quota.resolveDeviceQuotaFeature({
         typeCode: row.type_code,
         categoryCode: model?.category_code,
         modelConfig: model?.config,
         deviceConfig: row.config,
       });
-      await quota.assertDeviceWriteQuota({ featureKey, deviceConfig: row.config, modelConfig: model?.config });
-    } else if (table === "location_systems") {
-      await require("../services/location/locationSystemOps").assertSystemLicensed(row.system_type);
-      await quota.assertSystemQuotaWithinLimit({ query, systemType: row.system_type, nextConfig: row.system_config });
+      // 額度檢查與還原 UPDATE 在同一額度範圍鎖內
+      restored = await quota.runWithDeviceQuota(
+        { featureKey, deviceConfig: row.config, modelConfig: model?.config },
+        restoreRow,
+      );
+    } else {
+      if (table === "location_systems") {
+        await require("../services/location/locationSystemOps").assertSystemLicensed(row.system_type);
+        await quota.assertSystemQuotaWithinLimit({ query, systemType: row.system_type, nextConfig: row.system_config });
+      }
+      restored = await restoreRow();
     }
-
-    const restored = await query(
-      `UPDATE ${table} SET archived_at = NULL WHERE id = ?
-       AND (${restorePrerequisites[table] || "TRUE"}) RETURNING id`,
-      [id],
-    );
     if (!restored.length) throwApiError(C.CONFLICT, "請先還原關聯資料");
     return row;
   }).catch((error) => {
