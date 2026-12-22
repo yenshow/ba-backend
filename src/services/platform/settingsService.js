@@ -67,15 +67,12 @@ async function getSettingByKey(key, options = {}) {
   );
 }
 
-async function getSettingsByKeys(keys) {
-  if (!Array.isArray(keys) || keys.length === 0) {
-    return {};
-  }
-
+async function getSettingsByKeys(keys, query = db.query) {
+  if (!Array.isArray(keys) || keys.length === 0) return {};
   return runDb(
     async () => {
       const placeholders = keys.map((_, index) => `$${index + 1}`).join(", ");
-      const result = await db.query(
+      const result = await query(
         `SELECT key, value 
 			 FROM active_system_settings 
 			 WHERE key IN (${placeholders})`,

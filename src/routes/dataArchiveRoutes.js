@@ -5,6 +5,9 @@ const asyncHandler = require("../utils/asyncHandler");
 const C = require("../utils/apiErrorCodes");
 const { throwApiError } = require("../utils/apiErrors");
 const { archiveLabels } = require("../database/archiveSchema");
+const { LEDGER_KEY } = require("../services/license/licenseStore");
+const quota = require("../services/license/licenseQuotaService");
+const { parseJsonish, resolveQuotaFeature } = require("../services/license/licenseUsage");
 
 const router = express.Router();
 router.use(authenticate, requirePlatformAdmin);
@@ -47,12 +50,14 @@ router.get("/:type", asyncHandler(async (req, res) => {
          WHERE j.person_id = t.id AND j.completed_at IS NULL
        ) AS device_sync_pending`
     : "";
+  const settingFilter = table === "system_settings" ? "AND t.key <> ?" : "";
+  const params = table === "system_settings" ? [before, before, LEDGER_KEY] : [before, before];
   const rows = await db.query(
     `SELECT id, archived_at, coalesce(t.${archiveLabels.get(table)}::text, id::text) AS label${extra}
      FROM ${table} t
-     WHERE archived_at IS NOT NULL AND (?::bigint IS NULL OR id < ?::bigint)
+     WHERE archived_at IS NOT NULL AND (?::bigint IS NULL OR id < ?::bigint) ${settingFilter}
      ORDER BY id DESC LIMIT 101`,
-    [before, before],
+    params,
   );
   res.sendSuccess({ items: rows.slice(0, 100), hasMore: rows.length > 100 });
 }));
@@ -84,13 +89,15 @@ router.post("/:type/:id/restore", asyncHandler(async (req, res) => {
       devices: "id, model_id, type_code, config",
       location_systems: "id, system_type, system_config",
     };
+    const settingFilter = table === "system_settings" ? "AND key <> ?" : "";
+    const params = table === "system_settings" ? [id, LEDGER_KEY] : [id];
     const [row] = await query(
-      `SELECT ${restoreFields[table] || "id"} FROM ${table} WHERE id = ? AND archived_at IS NOT NULL FOR UPDATE`,
-      [id],
+      `SELECT ${restoreFields[table] || "id"} FROM ${table}
+       WHERE id = ? AND archived_at IS NOT NULL ${settingFilter} FOR UPDATE`,
+      params,
     );
     if (!row) throwApiError(C.NOT_FOUND, "找不到封存資料");
 
-    const quota = require("../services/license/licenseQuotaService");
     const restoreRow = () =>
       query(
         `UPDATE ${table} SET archived_at = NULL WHERE id = ?
@@ -99,22 +106,23 @@ router.post("/:type/:id/restore", asyncHandler(async (req, res) => {
       );
     let restored;
     if (table === "devices") {
-      const [model] = await query("SELECT category_code, config FROM active_device_models WHERE id = ?", [row.model_id]);
+      const [model] = await query("SELECT category_code, config FROM device_models WHERE id = ? AND archived_at IS NULL FOR SHARE", [row.model_id]);
       if (!model) throwApiError(C.CONFLICT, "請先還原設備型號");
-      const { featureKey } = quota.resolveDeviceQuotaFeature({
+      const deviceConfig = parseJsonish(row.config);
+      const modelConfig = parseJsonish(model.config);
+      const featureKey = resolveQuotaFeature({
         typeCode: row.type_code,
-        categoryCode: model?.category_code,
-        modelConfig: model?.config,
-        deviceConfig: row.config,
+        categoryCode: model.category_code,
+        modelConfig,
+        deviceConfig,
       });
       // 額度檢查與還原 UPDATE 在同一額度範圍鎖內
       restored = await quota.runWithDeviceQuota(
-        { featureKey, deviceConfig: row.config, modelConfig: model?.config },
+        { featureKey, deviceConfig, modelConfig, query },
         restoreRow,
       );
     } else {
       if (table === "location_systems") {
-        await require("../services/location/locationSystemOps").assertSystemLicensed(row.system_type);
         await quota.assertSystemQuotaWithinLimit({ query, systemType: row.system_type, nextConfig: row.system_config });
       }
       restored = await restoreRow();

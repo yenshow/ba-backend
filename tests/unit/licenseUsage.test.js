@@ -225,7 +225,22 @@ test("共用點數池：設備寫入（環境感測器）與系統點數共用�
   });
 });
 
-test("usedPoolPoints：跨系統同一點位全域去重", () => {
+test("基礎設施和電梯只計有效位址，保留位址 0", () => {
+  assert.equal(usage.countSystemUnits("lighting", {
+    device_ids: [1],
+    status_points: {
+      missing: { type: "holding", address: null },
+      blank: { type: "holding", address: " " },
+      fraction: { type: "holding", address: 1.5 },
+      actual: { type: "input", address: 0 },
+    },
+  }), 1);
+  assert.equal(usage.countSystemUnits("elevator", {
+    floors: [{ di_address: "" }, { di_address: 0 }, { di_address: "0" }, { di_address: 1.5 }],
+  }), 1);
+});
+
+test("共用點數池：跨系統同一點位全域去重", () => {
   const snapshot = {
     devices: [],
     systems: [
@@ -234,7 +249,7 @@ test("usedPoolPoints：跨系統同一點位全域去重", () => {
     ],
     multimediaSeats: 0,
   };
-  assert.equal(usage.usedPoolPoints(snapshot), 3);
+  assert.equal(usage.summarizePoolUsage(snapshot).usedPoints, 3);
 });
 
 test("點位排他：同一點位不可綁在兩個系統；LICENSE_POINT_EXCLUSIVITY=false 時放寬", async (t) => {

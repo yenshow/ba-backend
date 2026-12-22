@@ -10,6 +10,7 @@ const {
 } = require("../../utils/deviceHelpers");
 const websocketService = require("../websocket/websocketService");
 const licenseQuotaService = require("../license/licenseQuotaService");
+const { resolveQuotaFeature } = require("../license/licenseUsage");
 const mediaMTXConfigSyncService = require("../communication/mediaMTXConfigSyncService");
 const mediaMTXService = require("../communication/mediaMTXService");
 const logger = require("../../utils/logger");
@@ -187,6 +188,7 @@ function applyVideoIntercomModelDefaults(config, modelConfig, modelPort) {
 }
 
 async function applyControllerConnectionConfig({
+  query,
   config,
   modelConfig,
   modelPort,
@@ -221,7 +223,7 @@ async function applyControllerConnectionConfig({
       sql += " AND id != ?";
       params.push(excludeDeviceId);
     }
-    const existing = await db.query(sql, params);
+    const existing = await query(sql, params);
     if (existing.length > 0) {
       throwApiError(
         C.DEVICE_DUPLICATE_CONNECTION,
@@ -258,7 +260,7 @@ async function applyControllerConnectionConfig({
         sql += " AND id != ?";
         params.push(excludeDeviceId);
       }
-      const existingDevices = await db.query(sql, params);
+      const existingDevices = await query(sql, params);
 
       const usedUnitIds = new Set();
       existingDevices.forEach((device) => {
@@ -302,7 +304,7 @@ async function applyControllerConnectionConfig({
       sql += " AND id != ?";
       params.push(excludeDeviceId);
     }
-    const existing = await db.query(sql, params);
+    const existing = await query(sql, params);
     if (existing.length > 0) {
       throwApiError(
         C.DEVICE_DUPLICATE_CONNECTION,
@@ -471,9 +473,22 @@ async function getDeviceById(id, { forApi = false } = {}) {
   }
 }
 
-// 創建設備
-async function createDevice(deviceData, userId) {
-  try {
+/** 設備交易先鎖定目標型號，再依其分類與設定驗額。 */
+const readDeviceModelForWrite = async (query, id, typeCode) => {
+  const [model] = await query(
+    `SELECT id, type_code, category_code, port, unit_id, config
+     FROM device_models WHERE id = ? AND archived_at IS NULL FOR SHARE`,
+    [id],
+  );
+  if (!model) throwApiError(C.DEVICE_MODEL_NOT_FOUND, "設備型號不存在");
+  if (model.type_code !== typeCode) {
+    throwApiError(C.DEVICE_MODEL_TYPE_MISMATCH, "設備型號的類型與設備類型不匹配");
+  }
+  return model;
+};
+
+const persistNewDevice = (deviceData, userId) =>
+  db.transaction(async (query) => {
     const { name, type_code, model_id, description, config, enabled } = deviceData;
 
     // 驗證必填欄位
@@ -501,26 +516,11 @@ async function createDevice(deviceData, userId) {
       throwApiError(C.DEVICE_MODEL_ID_REQUIRED, "設備型號 ID 不能為空");
     }
 
-    // 驗證設備型號是否存在且類型匹配
-    const models = await db.query(
-      "SELECT id, type_code, category_code, port, unit_id, config FROM active_device_models WHERE id = ?",
-      [model_id],
-    );
-    if (models.length === 0) {
-      throwApiError(C.DEVICE_MODEL_NOT_FOUND, "設備型號不存在");
-    }
-
-    if (String(models[0].type_code || "") !== typeCode) {
-      throwApiError(
-        C.DEVICE_MODEL_TYPE_MISMATCH,
-        "設備型號的類型與設備類型不匹配",
-      );
-    }
-
-    const modelPort = models[0].port ?? null;
-    const modelUnitId = models[0].unit_id ?? null;
-    const modelConfig = parseConfig(models[0].config) || {};
-    const modelCategoryCode = models[0].category_code;
+    const model = await readDeviceModelForWrite(query, model_id, typeCode);
+    const modelPort = model.port ?? null;
+    const modelUnitId = model.unit_id ?? null;
+    const modelConfig = parseConfig(model.config) || {};
+    const modelCategoryCode = model.category_code;
 
     if (typeCode === "controller") {
       ensureControllerHcnetProtocol(config, modelConfig);
@@ -535,7 +535,7 @@ async function createDevice(deviceData, userId) {
       applySoyalLinkFlagFromModel(config, modelCategoryCode);
     }
 
-    const { featureKey } = licenseQuotaService.resolveDeviceQuotaFeature({
+    const featureKey = resolveQuotaFeature({
       typeCode,
       categoryCode: modelCategoryCode,
       modelConfig,
@@ -558,6 +558,7 @@ async function createDevice(deviceData, userId) {
 
     if (typeCode === "controller") {
       await applyControllerConnectionConfig({
+        query,
         config,
         modelConfig,
         modelPort,
@@ -591,7 +592,7 @@ async function createDevice(deviceData, userId) {
           config.unitId = modelUnitId;
         } else {
           // 查詢相同 host + port 的設備，找出已使用的 unitId
-          const existingDevices = await db.query(
+          const existingDevices = await query(
             `SELECT config FROM devices 
 					WHERE archived_at IS NULL AND type_code = ? 
 					AND config->>'protocol' = 'modbus'
@@ -631,7 +632,7 @@ async function createDevice(deviceData, userId) {
       }
 
       // 檢查是否已有相同連接配置的設備（host + port + unitId）
-      const existing = await db.query(
+      const existing = await query(
         `SELECT id FROM devices 
 				WHERE archived_at IS NULL AND type_code = ? 
 				AND config->>'protocol' = 'modbus'
@@ -656,9 +657,9 @@ async function createDevice(deviceData, userId) {
     const sealedConfig = sealDeviceConfigForStorage(config);
     // 額度檢查與 INSERT 在同一額度範圍鎖內，避免並行建立超過上限
     const result = await licenseQuotaService.runWithDeviceQuota(
-      { featureKey, deviceConfig: config, modelConfig },
-      () =>
-        db.query(
+      { featureKey, deviceConfig: config, modelConfig, query },
+      (query) =>
+        query(
           "INSERT INTO devices (name, type_code, model_id, description, config, enabled, created_by) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
           [
             name.trim(),
@@ -672,9 +673,15 @@ async function createDevice(deviceData, userId) {
         ),
     );
 
+    return result[0].id;
+  });
+
+async function createDevice(deviceData, userId) {
+  try {
+    const id = await persistNewDevice(deviceData, userId);
     // 取得建立的設備
-    const deviceResult = await getDeviceById(result[0].id);
-    invalidateDeviceLoggingConfig(result[0].id);
+    const deviceResult = await getDeviceById(id);
+    invalidateDeviceLoggingConfig(id);
 
     // 攝影機：自動套用到 MediaMTX（立即更新 + 產生 generated 檔供下次啟動）
     try {
@@ -759,19 +766,19 @@ async function createDevice(deviceData, userId) {
 }
 
 // 更新設備
-async function updateDevice(id, deviceData, userId) {
-  try {
+const persistDeviceUpdate = (id, deviceData) =>
+  db.transaction(async (query) => {
     const { name, model_id, description, type_code, enabled } = deviceData;
     let { config } = deviceData;
 
     // 檢查設備是否存在（帶型號分類，供火災檢測訂閱刷新判斷）
-    const existing = await db.query(
+    const existing = await query(
       `
       SELECT d.*, dm.category_code AS model_category_code
-      FROM active_devices d
+      FROM devices d
       LEFT JOIN device_models dm ON dm.id = d.model_id
-      WHERE d.id = ?
-      LIMIT 1
+      WHERE d.id = ? AND d.archived_at IS NULL
+      FOR UPDATE OF d
       `,
       [id],
     );
@@ -780,7 +787,6 @@ async function updateDevice(id, deviceData, userId) {
     }
 
     const existingDevice = existing[0];
-    const prevEnabled = parseEnabledFlag(existingDevice.enabled, true);
 
     // 構建更新欄位
     const updates = [];
@@ -812,25 +818,6 @@ async function updateDevice(id, deviceData, userId) {
         throwApiError(C.DEVICE_MODEL_ID_REQUIRED, "設備型號 ID 不能為空");
       }
 
-      // 驗證設備型號是否存在
-      const models = await db.query(
-        "SELECT id, type_code, port, unit_id FROM active_device_models WHERE id = ?",
-        [model_id],
-      );
-      if (models.length === 0) {
-        throwApiError(C.DEVICE_MODEL_NOT_FOUND, "設備型號不存在");
-      }
-
-      // 驗證類型匹配
-      const currentTypeCode =
-        normalizeDeviceTypeCode(type_code) || String(existingDevice.type_code || "");
-      if (String(models[0].type_code || "") !== String(currentTypeCode || "")) {
-        throwApiError(
-          C.DEVICE_MODEL_TYPE_MISMATCH,
-          "設備型號的類型與設備類型不匹配",
-        );
-      }
-
       updates.push("model_id = ?");
       params.push(model_id);
     }
@@ -848,33 +835,22 @@ async function updateDevice(id, deviceData, userId) {
     /** config 變更時的額度檢查參數；與 UPDATE 同一額度範圍鎖內執行 */
     let quotaCheck = null;
 
-    if (config !== undefined) {
-      // 取得當前或新的類型代碼
+    if (config !== undefined || model_id !== undefined || type_code !== undefined) {
+      // 型號或類型改變也會影響授權分類與有效設定。
       const typeCode =
         normalizeDeviceTypeCode(type_code) || String(existingDevice.type_code || "");
 
       const existingConfig = parseConfig(existingDevice.config);
       // 密碼留空＝沿用既有密文
-      config = mergeDeviceConfigPassword(config, existingConfig);
+      config = mergeDeviceConfigPassword(config === undefined ? existingConfig : config, existingConfig);
       const finalModelId =
         model_id !== undefined ? model_id : existingDevice.model_id;
 
-      let modelPort = null;
-      let modelUnitId = null;
-      let modelConfig = {};
-      let modelCategoryCode = null;
-      if (finalModelId) {
-        const models = await db.query(
-          "SELECT port, unit_id, config, category_code FROM active_device_models WHERE id = ?",
-          [finalModelId],
-        );
-        if (models.length > 0) {
-          modelPort = models[0].port ?? null;
-          modelUnitId = models[0].unit_id ?? null;
-          modelConfig = parseConfig(models[0].config) || {};
-          modelCategoryCode = models[0].category_code;
-        }
-      }
+      const model = await readDeviceModelForWrite(query, finalModelId, typeCode);
+      const modelPort = model.port ?? null;
+      const modelUnitId = model.unit_id ?? null;
+      const modelConfig = parseConfig(model.config) || {};
+      const modelCategoryCode = model.category_code;
 
       if (typeCode === "controller") {
         ensureControllerHcnetProtocol(config, modelConfig);
@@ -889,7 +865,7 @@ async function updateDevice(id, deviceData, userId) {
         applySoyalLinkFlagFromModel(config, modelCategoryCode);
       }
 
-      const { featureKey } = licenseQuotaService.resolveDeviceQuotaFeature({
+      const featureKey = resolveQuotaFeature({
         typeCode,
         categoryCode: modelCategoryCode,
         modelConfig,
@@ -918,6 +894,7 @@ async function updateDevice(id, deviceData, userId) {
 
       if (typeCode === "controller") {
         await applyControllerConnectionConfig({
+          query,
           config,
           modelConfig,
           modelPort,
@@ -946,7 +923,7 @@ async function updateDevice(id, deviceData, userId) {
 
             if (finalHost && finalPort) {
               // 查詢相同 host + port 的設備，找出已使用的 unitId（排除當前設備）
-              const existingDevices = await db.query(
+              const existingDevices = await query(
                 `SELECT config FROM devices 
 							WHERE archived_at IS NULL AND type_code = ? 
 							AND id != ?
@@ -1015,7 +992,7 @@ async function updateDevice(id, deviceData, userId) {
           config.port !== undefined &&
           config.unitId !== undefined
         ) {
-          const existing = await db.query(
+          const existing = await query(
             `SELECT id FROM devices 
 						WHERE archived_at IS NULL AND type_code = ? 
 						AND id != ?
@@ -1044,13 +1021,21 @@ async function updateDevice(id, deviceData, userId) {
 
     params.push(id);
 
-    await licenseQuotaService.runWithDeviceQuota(quotaCheck || {}, () =>
-      db.query(
+    await licenseQuotaService.runWithDeviceQuota({ ...quotaCheck, query }, (query) =>
+      query(
         `UPDATE active_devices SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         params,
       ),
     );
 
+    return existingDevice;
+  });
+
+async function updateDevice(id, deviceData, userId) {
+  try {
+    const existingDevice = await persistDeviceUpdate(id, deviceData);
+    const { enabled } = deviceData;
+    const prevEnabled = parseEnabledFlag(existingDevice.enabled, true);
     invalidateDeviceLoggingConfig(id);
 
     // 取得更新後的設備
@@ -1090,7 +1075,9 @@ async function updateDevice(id, deviceData, userId) {
 
     // 構建變更的欄位列表
     const changes = {};
+    const { name, type_code, model_id, description, config } = deviceData;
     const fields = { name, type_code, model_id, description, config, enabled };
+    if (model_id !== undefined || type_code !== undefined) changes.config = true;
     Object.keys(fields).forEach((key) => {
       if (fields[key] !== undefined) {
         changes[key] = true;

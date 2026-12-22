@@ -305,42 +305,6 @@ function reduceDailyFirstLast(events) {
   return out;
 }
 
-/**
- * 對接考勤彙整：批次觸及 limit 時末日本可能不完整，先扣住不輸出，游標停在完整日末。
- * 整批同日則仍輸出並推進游標（避免卡住）。
- */
-function reduceDailyFirstLastForSync(rawEvents, fetchLimit) {
-  const raw = rawEvents || [];
-  const lim = clampLimit(fetchLimit);
-  const reduced = reduceDailyFirstLast(raw);
-  if (!raw.length) {
-    return { events: [], cursorEvent: null };
-  }
-
-  const hitLimit = raw.length >= lim;
-  if (!hitLimit) {
-    return { events: reduced, cursorEvent: raw[raw.length - 1] };
-  }
-
-  const lastDay = taipeiDateKey(raw[raw.length - 1]?.timestamp);
-  if (!lastDay) {
-    return { events: reduced, cursorEvent: raw[raw.length - 1] };
-  }
-
-  const completeEvents = reduced.filter(
-    (e) => taipeiDateKey(e.timestamp) && taipeiDateKey(e.timestamp) < lastDay,
-  );
-  if (completeEvents.length > 0) {
-    const cursorPool = raw.filter((e) => taipeiDateKey(e.timestamp) < lastDay);
-    return {
-      events: completeEvents,
-      cursorEvent: cursorPool[cursorPool.length - 1] ?? null,
-    };
-  }
-
-  return { events: reduced, cursorEvent: raw[raw.length - 1] };
-}
-
 // --- 門禁（access_control）---
 
 const ACCESS_CONTROL_FIELD_CATALOG = [
@@ -572,7 +536,6 @@ function buildAccessControlEventDto(row, ctx) {
     exitDeviceIds: ctx.exitDeviceIds,
   });
   const verifyMethod = resolveVerifyMethodLabel(payload) ?? "";
-  const mask = resolveMaskCode(payload) ?? "";
   const alcohol = resolveAlcoholConcentration(payload);
   const cardFromPayload = payload.cardNo != null ? String(payload.cardNo).trim() : "";
   const cardFromLadder =
@@ -594,7 +557,7 @@ function buildAccessControlEventDto(row, ctx) {
     timestamp: row.event_time_text,
     eventType,
     verifyMethod,
-    mask,
+    mask: resolveMaskCode(payload),
     alcoholValue: alcohol?.value ?? null,
     alcoholUnit: alcohol?.unit ?? null,
     alcoholDisplay: formatAlcoholConcentrationDisplay(alcohol),
@@ -671,53 +634,7 @@ async function resolveGroupIdsWithChildren(groupIds, query = db.query) {
   return [...all];
 }
 
-function buildAccessTimeWindow({ cursorTsText, cursorEventId, cursorSourceKind, sourceKind, startTime, endTime }) {
-  const endIso =
-    endTime != null
-      ? new Date(endTime).toISOString()
-      : new Date().toISOString();
-  if (startTime != null && endTime != null) {
-    return {
-      whereSql: `event_time_col >= ?::timestamptz AND event_time_col < ?::timestamptz`,
-      params: [new Date(startTime).toISOString(), endIso],
-    };
-  }
-  const cursor = String(cursorTsText ?? "").trim() || null;
-  if (!cursor) {
-    return {
-      whereSql: `event_time_col > ?::timestamptz AND event_time_col <= ?::timestamptz`,
-      params: [new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(), endIso],
-    };
-  }
-  if ((cursorSourceKind === "door" || cursorSourceKind === "face") &&
-      /^[1-9]\d*$/.test(String(cursorEventId ?? ""))) {
-    if (cursorSourceKind === sourceKind) {
-      return {
-        whereSql: "(event_time_col, e.id) > (?::timestamptz, ?) AND event_time_col <= ?::timestamptz",
-        params: [cursor, cursorEventId, endIso],
-      };
-    }
-    if (cursorSourceKind === "door") {
-      return {
-        whereSql: "event_time_col >= ?::timestamptz AND event_time_col <= ?::timestamptz",
-        params: [cursor, endIso],
-      };
-    }
-  }
-  return {
-    whereSql: `event_time_col > ?::timestamptz AND event_time_col <= ?::timestamptz`,
-    params: [cursor, endIso],
-  };
-}
-
-function replaceEventTimeCol(sql, columnExpr) {
-  return sql.replaceAll("event_time_col", columnExpr);
-}
-
 async function fetchMergedAccessEvents({
-  cursorTsText,
-  cursorEventId,
-  cursorSourceKind,
   startTime,
   endTime,
   limit,
@@ -725,48 +642,23 @@ async function fetchMergedAccessEvents({
   query = db.query,
 }) {
   const ctx = await loadAccessControlDeviceContext(query);
-  const lim = clampLimit(limit);
-  const groupIdsAll =
-    groupIds.length > 0 ? await resolveGroupIdsWithChildren(groupIds, query) : [];
-  const groupSql =
-    groupIdsAll.length > 0
-      ? ` AND p.person_group_id IN (${groupIdsAll.map(() => "?").join(",")})`
-      : "";
-  const groupParams = groupIdsAll;
-  const sources = [
-    [ACCESS_CONTROL_EVENT_SELECT, "e.device_id IS NOT NULL", "door"],
-    [FACE_CONTRAST_EVENT_SELECT, "TRUE", "face"],
-  ];
-  const fullWindow = limit === null;
-  const readSource = ([selectSql, filter, sourceKind]) => {
-    if (fullWindow) {
-      return fetchRowsInWindow({
-          selectSql, timeColumn: "e.event_time", idColumn: "e.id",
-          startTime, endTime, limit, extraWhere: filter + groupSql,
-          extraParams: groupParams, query,
-      });
-    }
-    const { whereSql, params } = buildAccessTimeWindow({
-      cursorTsText, cursorEventId, cursorSourceKind, sourceKind, startTime, endTime,
-    });
-    return query(
-      `${selectWithEventTime(selectSql, "e.event_time")}
-       WHERE ${filter} AND ${replaceEventTimeCol(whereSql, "e.event_time")}${groupSql}
-       ORDER BY e.event_time ASC, e.id ASC
-       LIMIT ?`,
-      [...params, ...groupParams, lim],
-    );
-  };
-  const [doorRows, faceRows] = fullWindow
-    ? [await readSource(sources[0]), await readSource(sources[1])]
-    : await Promise.all(sources.map(readSource));
-
+  const groupIdsAll = groupIds.length ? await resolveGroupIdsWithChildren(groupIds, query) : [];
+  const groupSql = groupIdsAll.length
+    ? " AND p.person_group_id IN (" + groupIdsAll.map(() => "?").join(",") + ")"
+    : "";
+  const readSource = (selectSql, filter) => fetchRowsInWindow({
+    selectSql, timeColumn: "e.event_time", idColumn: "e.id",
+    startTime, endTime, limit, extraWhere: filter + groupSql,
+    extraParams: groupIdsAll, query,
+  });
+  const doorRows = await readSource(ACCESS_CONTROL_EVENT_SELECT, "e.device_id IS NOT NULL");
+  const faceRows = await readSource(FACE_CONTRAST_EVENT_SELECT, "TRUE");
   const merged = [
-    ...(doorRows || []).map((row) => buildAccessControlEventDto(row, ctx)),
-    ...(faceRows || []).map((row) => buildFaceContrastEventDto(row, ctx)),
+    ...doorRows.map((row) => buildAccessControlEventDto(row, ctx)),
+    ...faceRows.map((row) => buildFaceContrastEventDto(row, ctx)),
   ];
   merged.sort(cmpEventSort);
-  return fullWindow ? merged : merged.slice(0, lim);
+  return limit === null ? merged : merged.slice(0, clampLimit(limit));
 }
 
 const accessControlAdapter = {
@@ -790,16 +682,20 @@ const accessControlAdapter = {
   },
   getFieldByKey: getAccessControlFieldByKey,
   mapValue: mapAccessControlEventToFieldValue,
-  async fetchForSync({ cursorTsText, cursorEventId, cursorSourceKind, limit, options }) {
-    const grain = readAccessGrain(options);
-    const events = await fetchMergedAccessEvents({ cursorTsText, cursorEventId, cursorSourceKind, limit });
-    if (grain !== "daily_first_last") {
-      return {
-        events,
-        cursorEvent: events.at(-1) ?? null,
-      };
+  async fetchQueuedEvents(entries, query) {
+    const ctx = await loadAccessControlDeviceContext(query);
+    const sources = [
+      ["door", ACCESS_CONTROL_EVENT_SELECT, buildAccessControlEventDto],
+      ["face", FACE_CONTRAST_EVENT_SELECT, buildFaceContrastEventDto],
+    ];
+    const bySourceId = new Map();
+    for (const [kind, select, mapRow] of sources) {
+      const ids = entries.filter((entry) => entry.source_kind === kind).map((entry) => entry.source_id);
+      if (!ids.length) continue;
+      const rows = await query(`${selectWithEventTime(select, "e.event_time")} WHERE e.id = ANY(?::bigint[])`, [ids]);
+      for (const row of rows) bySourceId.set(`${kind}:${row.id}`, mapRow(row, ctx));
     }
-    return reduceDailyFirstLastForSync(events, limit);
+    return entries.map((entry) => bySourceId.get(`${entry.source_kind}:${entry.source_id}`)).filter(Boolean);
   },
   async fetchForExport({ filter, startTime, endTime, limit, query }) {
     const groupIds = parseIdList(filter?.groupIds);

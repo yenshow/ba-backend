@@ -189,6 +189,7 @@ async function close() {
 module.exports = {
   pool,
   query,
+  convertQueryParams,
   transaction,
   testConnection,
   waitForDatabase,

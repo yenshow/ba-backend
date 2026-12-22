@@ -32,11 +32,6 @@ const FEATURE_KEYS_CENTRAL = [
 /** 本實例 API／授權檢查可用的 feature keys（雙前端並跑時不因 deployment profile 縮減） */
 const getActiveFeatureKeys = () => FEATURE_KEYS_CENTRAL;
 
-/** 舊 license 鍵讀取時正規化 */
-const FEATURE_KEY_ALIASES = {
-  access_security: "intercom",
-};
-
 /** 額度欄位：共用點數池只有 maxPoints（點）；其餘 Feature 只有 maxDevices（台） */
 const quotaFieldOf = (key) => (key === QUOTA_POOL_KEY ? "maxPoints" : "maxDevices");
 
@@ -46,24 +41,15 @@ const parseStringValue = (value) => {
   return raw ? raw : null;
 };
 
+const normalizeFeatureKey = (value) => typeof value === "string" ? value.trim() || null : null;
 const normalizeFeatureArray = (arr) => {
   const raw = Array.isArray(arr)
     ? arr
-        .filter((x) => typeof x === "string")
-        .map((s) => s.trim())
+        .map(normalizeFeatureKey)
         .filter(Boolean)
-        .map((key) => FEATURE_KEY_ALIASES[key] || key)
     : [];
   const allowed = getActiveFeatureKeys();
   return [...new Set(raw.filter((key) => allowed.includes(key)))];
-};
-
-const toQuotaInt = (value) => {
-  if (value == null) return null;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return null;
-  const asInt = Math.floor(n);
-  return asInt >= 0 ? asInt : null;
 };
 
 /**
@@ -82,8 +68,7 @@ const normalizeQuotasObject = (quotas) => {
     if (!q || typeof q !== "object" || Array.isArray(q)) continue;
 
     const field = quotaFieldOf(key);
-    const n = toQuotaInt(q[field]);
-    if (n != null) normalized[key] = { [field]: n };
+    if (isValidQuotaValue(q[field])) normalized[key] = { [field]: q[field] };
   }
   return normalized;
 };
@@ -92,7 +77,7 @@ const isValidQuotaValue = (value) =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * 嚴格檢查平台回傳的 quotas（啟用前使用；與寬鬆的 normalizeQuotasObject 不同，不修正任何值）。
+ * 嚴格檢查平台回傳的 quotas（啟用前使用，回報無效欄位）。
  * 已知 key（允許的 feature key＋`points_pool`）若帶有額度欄位，必須是非負安全整數（number）；
  * 負數、小數、字串、超出安全整數範圍一律視為無效。未知 key 與未使用的欄位忽略。
  * @returns {{ ok: true } | { ok: false, invalid: Array<{ key: string, field: string, value: unknown }> }}
@@ -126,6 +111,7 @@ module.exports = {
   quotaFieldOf,
   getActiveFeatureKeys,
   parseStringValue,
+  normalizeFeatureKey,
   normalizeFeatureArray,
   normalizeQuotasObject,
 };

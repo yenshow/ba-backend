@@ -356,7 +356,8 @@ const cmdSeed = async (argv) => {
 const resetExternalCursor = (eventType) => withConfigChange(eventType, (query) =>
   query(
     `UPDATE external_sync_configs
-     SET cursor_ts = NULL, cursor_event_id = NULL, cursor_source_kind = NULL
+     SET cursor_ts = NULL, cursor_event_id = NULL, cursor_source_kind = NULL,
+         access_queue_initialized = FALSE, access_finalized_day = NULL
      WHERE event_type = ? AND archived_at IS NULL`,
     [eventType],
   ));

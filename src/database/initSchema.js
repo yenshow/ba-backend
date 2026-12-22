@@ -2,6 +2,7 @@ const { Pool } = require("pg");
 const config = require("../config");
 const logger = require("../utils/logger");
 const { ensureArchiveSchema } = require("./archiveSchema");
+const ensureExternalAccessSyncSchema = require("./externalAccessSyncSchema");
 
 const schemaLogger = logger.createLogger("initSchema");
 const syncDefinitions = require("../access/syncDefinitions");
@@ -1598,6 +1599,7 @@ async function initSchema() {
         schedule_freq VARCHAR(16) NOT NULL DEFAULT 'daily' CHECK (schedule_freq IN ('daily','weekly','monthly','interval')),
         schedule_day INTEGER NULL,
         export_interval_seconds INTEGER NULL,
+        interval_started_at TIMESTAMPTZ,
         storage_type VARCHAR(8) NOT NULL CHECK (storage_type IN ('local','sftp')),
         local_dir TEXT,
         sftp_host TEXT,
@@ -1664,6 +1666,11 @@ async function initSchema() {
       CREATE TABLE IF NOT EXISTS record_export_run_logs (
         id BIGSERIAL PRIMARY KEY,
         rule_id INTEGER NOT NULL REFERENCES record_export_rules(id) ON DELETE CASCADE,
+        run_kind TEXT CHECK (run_kind IN ('interval', 'fixed', 'backfill')),
+        window_start TIMESTAMPTZ,
+        window_end TIMESTAMPTZ,
+        output_path TEXT,
+        staged_at TIMESTAMPTZ,
         started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
         finished_at TIMESTAMPTZ,
         success BOOLEAN NOT NULL DEFAULT FALSE,
@@ -1682,6 +1689,7 @@ async function initSchema() {
     schemaLogger.info("record_export_run_logs 表已建立", {
       module: "initSchema",
     });
+    await require("./schemaPatches").ensureRecordExportRunTracking(targetPool);
 
     await targetPool.query(`
       CREATE TABLE IF NOT EXISTS pda_scan_events (
@@ -1905,6 +1913,7 @@ async function initSchema() {
 
     await ensureIsapiAccessCatchupSchema(targetPool);
     await ensureArchiveSchema(targetPool);
+    await ensureExternalAccessSyncSchema(targetPool);
 
     // 產品型號 catalog：僅補入不存在資料，不覆寫現場既有設定（需 archived_at）
     const deviceModelSync = await syncDeviceModelCatalog(targetPool);

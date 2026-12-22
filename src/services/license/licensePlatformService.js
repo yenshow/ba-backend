@@ -43,17 +43,21 @@ const getClient = () => {
 };
 
 const unwrapResult = (data) => {
-  if (!data || typeof data !== "object") return null;
-  if (data.success === true && data.result && typeof data.result === "object") {
-    return data.result;
+  if (data?.success === false) {
+    throwPlatformError(data.message, { statusCode: data.statusCode, data });
   }
-  if (data.success === false) {
-    throwPlatformError(data.message || "授權平台回傳錯誤", {
-      statusCode: data.statusCode,
-      data,
-    });
+  const result = data?.result;
+  if (
+    data?.success !== true ||
+    !result ||
+    typeof result !== "object" ||
+    Array.isArray(result) ||
+    !Array.isArray(result.features) ||
+    (result.isExtension !== undefined && typeof result.isExtension !== "boolean")
+  ) {
+    throwApiError(C.LICENSE_PLATFORM_INVALID_RESPONSE, "授權平台回傳格式不正確");
   }
-  throwPlatformError("授權平台回傳格式不正確", { data });
+  return result;
 };
 
 const activateOnline = async ({ licenseKey, deviceFingerprint } = {}) => {
@@ -76,15 +80,7 @@ const activateOnline = async ({ licenseKey, deviceFingerprint } = {}) => {
   };
   try {
     const res = await client.post("/activate", payload);
-    const result = unwrapResult(res.data);
-    if (!Array.isArray(result.features)) {
-      throwApiError(
-        C.LICENSE_PLATFORM_INVALID_RESPONSE,
-        "授權平台回傳格式不正確",
-        { statusCode: 502 },
-      );
-    }
-    return result;
+    return unwrapResult(res.data);
   } catch (error) {
     if (isAppError(error)) throw error;
     const statusCode = error?.response?.status;

@@ -99,15 +99,6 @@ const unionFeatures = (grants) => {
   return normalizeFeatureArray([...set]);
 };
 
-const cloneGrant = (grant) => ({
-  licenseKey: grant.licenseKey,
-  role: grant.role,
-  features: [...grant.features],
-  quotas: normalizeQuotasObject(grant.quotas),
-  activatedAt: grant.activatedAt,
-  method: grant.method,
-});
-
 /** 由帳本計算對外授權狀態（不含 `expired`、`usage`、`canActivate`） */
 const computeEffective = (ledger) => {
   const { grants, meta } = normalizeLedger(ledger);
@@ -130,11 +121,6 @@ const computeEffective = (ledger) => {
     })),
   };
 };
-
-const withMeta = (ledger, patch, now) => ({
-  ...ledger,
-  meta: { ...ledger.meta, ...patch, updatedAt: now },
-});
 
 const nowIso = (now) => (now instanceof Date ? now : new Date(now ?? Date.now())).toISOString();
 
@@ -173,10 +159,10 @@ const applyMain = (
   };
 };
 
-/** 副 LK 追加：依 licenseKey upsert（沿用既有 role），重複套用只覆蓋該筆 */
+/** 副 LK 依 licenseKey 更新自己的授予量。 */
 const applyExtension = (
   ledger,
-  { licenseKey, features, quotas, deviceFingerprint, method, now } = {},
+  { licenseKey, features, quotas, method, now } = {},
 ) => {
   const key = parseStringValue(licenseKey);
   if (!key) {
@@ -184,20 +170,14 @@ const applyExtension = (
   }
   const base = normalizeLedger(ledger);
   const at = nowIso(now);
-  const index = base.grants.findIndex((g) => g.licenseKey === key);
-  const role = index >= 0 ? base.grants[index].role : GRANT_ROLES.extension;
-  const grant = buildGrant({ licenseKey: key, role, features, quotas, method, now: at });
+  const index = base.grants.findIndex((g) => g.role === GRANT_ROLES.extension && g.licenseKey === key);
+  const grant = buildGrant({ licenseKey: key, role: GRANT_ROLES.extension, features, quotas, method, now: at });
 
-  const grants = base.grants.map(cloneGrant);
+  const grants = base.grants;
   if (index >= 0) grants[index] = grant;
   else grants.push(grant);
 
-  const fingerprint = parseStringValue(deviceFingerprint);
-  return withMeta(
-    { ...base, grants },
-    fingerprint ? { deviceFingerprint: fingerprint } : {},
-    at,
-  );
+  return { ...base, meta: { ...base.meta, updatedAt: at } };
 };
 
 module.exports = {

@@ -2,13 +2,15 @@
  * 授權用量（單一實作）：設備→Feature 對應、單位計數、用量快照。
  *
  * - `loadUsageSnapshot` 一次讀取設備與地點系統（可只讀其中一部分）。
- * - `usedUnitsFor`／`usedPoolPoints` 等為純函式，`getUsageSummary` 與各額度斷言共用。
+ * - `usedUnitsFor`／`summarizePoolUsage` 等為純函式，`getUsageSummary` 與各額度斷言共用。
  * 契約：docs/30-contracts/license-authorization.md §3
  */
 const db = require("../../database/db");
 const { parseConfig } = require("../../utils/deviceHelpers");
+const { normalizeFeatureKey } = require("./licenseFeatureKeys");
 const {
   collectConfiguredBitPointsFromSystemConfig,
+  parseBitAddress,
   normalizeModbusRegisterType: normalizeRegisterType,
 } = require("../devices/modbusDiDoConfig");
 const { isValidEnergyParameterKey } = require("../../constants/energyParameterCatalog");
@@ -29,12 +31,6 @@ const LOCATION_USAGE_SYSTEM_TYPES = [
   "elevator",
   "roll_call",
 ];
-
-const normalizeFeatureKey = (v) => {
-  if (typeof v !== "string") return null;
-  const s = v.trim();
-  return s ? s : null;
-};
 
 const normalizeCategoryCode = (v) => String(v || "").trim().toLowerCase();
 
@@ -142,7 +138,7 @@ const collectModbusSystemPointKeys = (systemConfig) => {
   const cfg = parseJsonish(systemConfig);
   const keys = new Set();
   const add = (deviceId, registerType, address) => {
-    if (!deviceId || !registerType || !Number.isFinite(address) || address < 0) {
+    if (!deviceId || !registerType || address == null) {
       return;
     }
     keys.add(`${deviceId}:${registerType}:${address}`);
@@ -161,7 +157,7 @@ const collectModbusSystemPointKeys = (systemConfig) => {
     if (!def || typeof def !== "object") continue;
     const registerType = normalizeRegisterType(def.registerType || def.type);
     if (registerType !== "holding" && registerType !== "input") continue;
-    const address = Number(def.address);
+    const address = parseBitAddress(def.address);
     let deviceId = defaultDeviceId;
     if (def.deviceId != null && def.deviceId !== "") {
       const own = Number(def.deviceId);
@@ -186,18 +182,17 @@ const countElevatorFloorDiPoints = (systemConfig) => {
   const floors = Array.isArray(cfg.floors) ? cfg.floors : [];
   const addrs = new Set();
   for (const floor of floors) {
-    const a = Number(floor?.di_address ?? floor?.diAddress);
-    if (Number.isFinite(a) && a >= 0) addrs.add(a);
+    const address = parseBitAddress(floor?.di_address ?? floor?.diAddress);
+    if (address != null) addrs.add(address);
   }
   if (addrs.size > 0) return addrs.size;
 
-  const start = Number(fd.point_start ?? fd.pointStart);
-  const endRaw = fd.point_end ?? fd.pointEnd;
-  const end = Number(endRaw);
-  if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+  const start = parseBitAddress(fd.point_start ?? fd.pointStart);
+  const end = parseBitAddress(fd.point_end ?? fd.pointEnd);
+  if (start != null && end != null && end >= start) {
     return end - start + 1;
   }
-  if (Number.isFinite(start) && floors.length > 0) {
+  if (start != null && floors.length > 0) {
     return floors.length;
   }
   return 0;
@@ -350,61 +345,47 @@ const usedSystemUnits = (snapshot, systemType, { excludeSystemId = null } = {}) 
  * @param {object} snapshot
  * @param {{
  *   excludeDeviceIds?: number[], excludeSystemId?: number|null,
- *   extraSystem?: { systemType: string, config: object }|null, extraSensorPoints?: number
+ *   extraSystem?: { systemType: string, config: object }|null, extraSensorPoints?: number, checkExclusivity?: boolean
  * }} [opts]
  */
-const usedPoolPoints = (
+const summarizePoolUsage = (
   snapshot,
-  { excludeDeviceIds, excludeSystemId = null, extraSystem = null, extraSensorPoints = 0 } = {},
+  {
+    excludeDeviceIds, excludeSystemId = null, extraSystem = null,
+    extraSensorPoints = 0, checkExclusivity = false,
+  } = {},
 ) => {
-  const modbusKeys = new Set();
-  let elevatorPoints = 0;
-  const addSystem = (systemType, config) => {
+  const nextType = extraSystem?.systemType;
+  const nextConfig = parseJsonish(extraSystem?.config);
+  const nextKeys = MODBUS_POINT_SYSTEM_TYPE_SET.has(nextType)
+    ? collectModbusSystemPointKeys(nextConfig)
+    : new Set();
+  const modbusKeys = new Set(nextKeys);
+  const conflicts = [];
+  let conflictCount = 0;
+  let elevatorPoints = nextType === "elevator" ? countElevatorFloorDiPoints(nextConfig) : 0;
+
+  for (const { id, systemType, config } of snapshot.systems) {
+    if (excludeSystemId != null && id === Number(excludeSystemId)) continue;
     if (systemType === "elevator") {
       elevatorPoints += countElevatorFloorDiPoints(config);
-      return;
+    } else if (MODBUS_POINT_SYSTEM_TYPE_SET.has(systemType)) {
+      for (const key of collectModbusSystemPointKeys(config)) {
+        modbusKeys.add(key);
+        if (checkExclusivity && nextKeys.has(key)) {
+          conflictCount += 1;
+          if (conflicts.length < 5) conflicts.push({ key, systemId: id, systemType });
+        }
+      }
     }
-    if (MODBUS_POINT_SYSTEM_TYPE_SET.has(systemType)) {
-      for (const key of collectModbusSystemPointKeys(config)) modbusKeys.add(key);
-    }
-  };
-
-  for (const system of snapshot.systems) {
-    if (excludeSystemId != null && system.id === Number(excludeSystemId)) continue;
-    addSystem(system.systemType, system.config);
   }
-  if (extraSystem) addSystem(extraSystem.systemType, parseJsonish(extraSystem.config));
 
   const sensorPoints =
     usedSensorPoints(snapshot, "environment", { excludeDeviceIds }) +
     usedSensorPoints(snapshot, "energy", { excludeDeviceIds }) +
     extraSensorPoints;
 
-  return modbusKeys.size + elevatorPoints + sensorPoints;
-};
-
-/**
- * 找出與其他基礎設施系統重複綁定的點位（一點授權只用於一處）。
- * @returns {Array<{ key: string, systemId: number, systemType: string }>}
- */
-const findBoundPointConflicts = (
-  snapshot,
-  { systemType, config, excludeSystemId = null } = {},
-) => {
-  if (!MODBUS_POINT_SYSTEM_TYPE_SET.has(systemType)) return [];
-  const next = collectModbusSystemPointKeys(parseJsonish(config));
-  if (next.size === 0) return [];
-  const conflicts = [];
-  for (const system of snapshot.systems) {
-    if (!MODBUS_POINT_SYSTEM_TYPE_SET.has(system.systemType)) continue;
-    if (excludeSystemId != null && system.id === Number(excludeSystemId)) continue;
-    for (const key of collectModbusSystemPointKeys(system.config)) {
-      if (next.has(key)) {
-        conflicts.push({ key, systemId: system.id, systemType: system.systemType });
-      }
-    }
-  }
-  return conflicts;
+  return { usedPoints: modbusKeys.size + elevatorPoints + sensorPoints, conflicts, conflictCount };
 };
 
 /**
@@ -450,12 +431,11 @@ const getUsageSummary = async (featureKeys) => {
     }
     usage[key] = entry;
   }
-  return { usage, poolUsedPoints: usedPoolPoints(snapshot) };
+  return { usage, poolUsedPoints: summarizePoolUsage(snapshot).usedPoints };
 };
 
 module.exports = {
   SNAPSHOT_PARTS,
-  normalizeFeatureKey,
   parseJsonish,
   resolveQuotaFeature,
   countEnabledSensorPoints,
@@ -465,7 +445,6 @@ module.exports = {
   usedSensorPoints,
   usedRollCallDeviceIds,
   usedSystemUnits,
-  usedPoolPoints,
-  findBoundPointConflicts,
+  summarizePoolUsage,
   getUsageSummary,
 };

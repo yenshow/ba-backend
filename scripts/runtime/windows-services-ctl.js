@@ -13,6 +13,7 @@
 
 const { spawnSync } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const {
   resolveProductCode,
@@ -106,7 +107,7 @@ function copyWinswExes(installRoot, ids) {
   }
 }
 
-function winswInstall(installRoot, id) {
+function winswInstall(installRoot, id, startType) {
   const exe = path.join(installRoot, "services", `${id}.exe`);
   const r = run(exe, ["install"]);
   // 已安裝時 WinSW 可能非 0 — 檢查服務是否存在
@@ -117,9 +118,12 @@ function winswInstall(installRoot, id) {
     console.error(`[services] install ${id} 失敗（服務未出現於 SCM）：${detail}`);
     return false;
   }
-  // LocalSystem + auto（WinSW XML 已設；再保險）
+  // 已登錄的服務也要套用此安裝目錄的啟動類型。
   run("sc.exe", ["config", id, "obj=", "LocalSystem"]);
-  run("sc.exe", ["config", id, "start=", "auto"]);
+  if (run("sc.exe", ["config", id, "start=", startType]).status !== 0) {
+    console.error(`[services] 無法設定 ${id} 的啟動類型：${startType}`);
+    return false;
+  }
   console.log(`[services] installed ${id}`);
   return true;
 }
@@ -287,10 +291,42 @@ function reinforceServiceDependencies(installRoot) {
   }
 }
 
+function readJsonFile(file) {
+  return JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+}
+
+function canManagePlatformServices(installRoot) {
+  const configPath = path.join(installRoot, "ha-config.json");
+  if (!fs.existsSync(configPath)) return true;
+  try {
+    const config = readJsonFile(configPath);
+    const statePath = path.join(installRoot, "logs", "ha-runtime-state.json");
+    const state = fs.existsSync(statePath) ? readJsonFile(statePath) : null;
+    const standbySignal = path.join(installRoot, "ba-backend", "postgres", "data", "standby.signal");
+    if (!state && config.preferredRole === "primary" && config.activationStarted !== true && !fs.existsSync(standbySignal)) {
+      return true;
+    }
+    // 與 HA Agent 相同以 os.networkInterfaces 判斷 VIP（netsh 輸出依語系而異）
+    const ownsVip = Object.values(os.networkInterfaces())
+      .flat()
+      .some((entry) => entry && (entry.family === "IPv4" || entry.family === 4) && entry.address === config.vip.address);
+    if (state?.runtimeRole === "active" && ownsVip) {
+      return true;
+    }
+  } catch (error) {
+    console.error(`[services] HA 狀態無法確認：${error.message}`);
+  }
+  console.error("[services] 本機尚未持有 HA Active 角色與 VIP。確認對端隔離後，請使用「雙機備援設定」→「恢復／接管」。");
+  return false;
+}
+
 function cmdInstall(installRoot) {
+  if (!canManagePlatformServices(installRoot)) return 1;
   const product = resolveProductCode(installRoot);
   const names = serviceNames(product);
   const nodeExe = resolveNode(installRoot);
+  const haConfig = path.join(installRoot, "ha-config.json");
+  const startType = fs.existsSync(haConfig) ? "demand" : "auto";
 
   ensureGenerated(installRoot, nodeExe);
   const ids = winswServiceIds(installRoot);
@@ -301,7 +337,7 @@ function cmdInstall(installRoot) {
   }
 
   for (const id of ids) {
-    if (!winswInstall(installRoot, id)) {
+    if (!winswInstall(installRoot, id, startType)) {
       return 1;
     }
   }
@@ -313,6 +349,7 @@ function cmdInstall(installRoot) {
 }
 
 function cmdStart(installRoot) {
+  if (!canManagePlatformServices(installRoot)) return 1;
   const product = resolveProductCode(installRoot);
   const names = serviceNames(product);
   reinforceServiceDependencies(installRoot);
@@ -336,6 +373,7 @@ function cmdStart(installRoot) {
 }
 
 function cmdStop(installRoot, { recordManualStop = true } = {}) {
+  if (recordManualStop && !canManagePlatformServices(installRoot)) return 1;
   const product = resolveProductCode(installRoot);
   for (const id of orderedWinswStopIds(installRoot)) {
     if (!stopOne(installRoot, id)) {
@@ -358,6 +396,7 @@ function cmdStop(installRoot, { recordManualStop = true } = {}) {
 }
 
 function cmdRestart(installRoot) {
+  if (!canManagePlatformServices(installRoot)) return 1;
   // 重產 WinSW XML（套用 .env 埠等）後再重啟
   const nodeExe = resolveNode(installRoot);
   // restart 內部 stop 不寫手動停機標記（隨後 start 會清標記）

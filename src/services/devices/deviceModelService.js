@@ -343,12 +343,12 @@ async function createDeviceModel(data, userId) {
   }
 }
 
-async function updateDeviceModel(id, data, userId) {
-  try {
+const persistDeviceModelUpdate = (id, data) =>
+  db.transaction(async (query) => {
     const { name, type_code, category_code, port, unit_id, description, config } =
       data;
 
-    const existing = await db.query("SELECT * FROM active_device_models WHERE id = ?", [
+    const existing = await query("SELECT * FROM device_models WHERE id = ? AND archived_at IS NULL FOR UPDATE", [
       id,
     ]);
 
@@ -385,7 +385,7 @@ async function updateDeviceModel(id, data, userId) {
     }
     const wantsChangeType = inputTypeCode && inputTypeCode !== currentTypeCode;
     if (wantsChangeType) {
-      const devices = await db.query(
+      const devices = await query(
         "SELECT id FROM active_devices WHERE model_id = ? LIMIT 1",
         [id],
       );
@@ -479,17 +479,21 @@ async function updateDeviceModel(id, data, userId) {
     params.push(id);
 
     const writeModel = () =>
-      db.query(
+      query(
         `UPDATE active_device_models SET ${updates.join(", ")}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         params,
       );
     // 額度檢查與型號寫入在同一額度範圍鎖內
     if (reclassCheck) {
-      await licenseQuotaService.runWithModelQuotaReclass(reclassCheck, writeModel);
+      await licenseQuotaService.runWithModelQuotaReclass(reclassCheck, writeModel, query);
     } else {
       await writeModel();
     }
+  });
 
+async function updateDeviceModel(id, data, userId) {
+  try {
+    await persistDeviceModelUpdate(id, data);
     const modelDevices = await db.query("SELECT id FROM devices WHERE model_id = ?", [
       id,
     ]);
@@ -528,23 +532,25 @@ async function updateDeviceModel(id, data, userId) {
 
 async function deleteDeviceModel(id) {
   try {
-    const models = await db.query("SELECT id FROM active_device_models WHERE id = ?", [
-      id,
-    ]);
+    await db.transaction(async (query) => {
+      const models = await query("SELECT id FROM device_models WHERE id = ? AND archived_at IS NULL FOR UPDATE", [
+        id,
+      ]);
 
-    if (models.length === 0) {
-      throwApiError(C.DEVICE_MODEL_NOT_FOUND, "設備型號不存在");
-    }
+      if (models.length === 0) {
+        throwApiError(C.DEVICE_MODEL_NOT_FOUND, "設備型號不存在");
+      }
 
-    const devices = await db.query(
-      "SELECT id FROM active_devices WHERE model_id = ? LIMIT 1",
-      [id],
-    );
-    if (devices.length > 0) {
-      throwApiError(C.DEVICE_MODEL_IN_USE, "無法刪除：仍有設備使用此型號");
-    }
+      const devices = await query(
+        "SELECT id FROM active_devices WHERE model_id = ? LIMIT 1",
+        [id],
+      );
+      if (devices.length > 0) {
+        throwApiError(C.DEVICE_MODEL_IN_USE, "無法刪除：仍有設備使用此型號");
+      }
 
-    await db.query("UPDATE device_models SET archived_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL", [id]);
+      await query("UPDATE device_models SET archived_at = CURRENT_TIMESTAMP WHERE id = ? AND archived_at IS NULL", [id]);
+    });
 
     return {
       message: "設備型號已刪除",

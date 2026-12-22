@@ -20,35 +20,28 @@ const {
 } = require("./exportSchedule");
 
 const SCHEMA_BACKOFF_MS = 15 * 60 * 1000;
-
-function isMissingColumnError(err) {
-  const msg = String(err?.message || err || "");
-  return /column .* does not exist/i.test(msg);
-}
+const SCHEDULE_RETRY_MS = 30_000;
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
 function createFixedScheduler({ logger: schedLogger, loadJobs }) {
   const timers = new Map();
   let stopped = false;
-  let schemaBackoffTimer = null;
+  let retryTimer = null;
   let schemaErrorLogged = false;
+  let revision = 0;
 
   const clearAll = () => {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
-    if (schemaBackoffTimer) {
-      clearTimeout(schemaBackoffTimer);
-      schemaBackoffTimer = null;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
     }
   };
 
-  const armTimer = (job, nextAt) => {
-    if (timers.has(job.key)) {
-      clearTimeout(timers.get(job.key));
-    }
-    timers.delete(job.key);
-
-    const nowMs = DateTime.now().setZone(ZONE).toMillis();
-    const delayMs = Math.max(1000, nextAt.toMillis() - nowMs);
+  const armTimer = (job, nextAt, scheduledRevision) => {
+    clearTimeout(timers.get(job.key));
+    const delayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(1000, nextAt.toMillis() - Date.now()));
     schedLogger?.info?.("已排程任務", {
       key: job.key,
       nextAt: nextAt.toISO(),
@@ -56,7 +49,13 @@ function createFixedScheduler({ logger: schedLogger, loadJobs }) {
     });
 
     const timer = setTimeout(async () => {
+      if (stopped || scheduledRevision !== revision || timers.get(job.key) !== timer) return;
       timers.delete(job.key);
+      // Long monthly delays exceed what one Node timer can represent.
+      if (Date.now() < nextAt.toMillis()) {
+        armTimer(job, nextAt, scheduledRevision);
+        return;
+      }
       try {
         await job.run();
       } catch (err) {
@@ -65,48 +64,42 @@ function createFixedScheduler({ logger: schedLogger, loadJobs }) {
           error: err?.message || String(err),
         });
       }
-      if (stopped) return;
-      if (typeof job.nextAfterRun === "function") {
-        try {
-          armTimer(job, job.nextAfterRun());
-        } catch (err) {
-          schedLogger?.warn?.("重排單一任務失敗", {
-            key: job.key,
-            error: err?.message || String(err),
-          });
-        }
-        return;
+      if (stopped || scheduledRevision !== revision) return;
+      try {
+        armTimer(job, job.nextAfterRun(), scheduledRevision);
+      } catch (err) {
+        schedLogger?.warn?.("重排單一任務失敗", {
+          key: job.key,
+          error: err?.message || String(err),
+        });
       }
-      await scheduleAll();
     }, delayMs);
 
     timers.set(job.key, timer);
   };
 
   const scheduleAll = async () => {
+    const scheduledRevision = ++revision;
     clearAll();
     if (stopped) return;
 
     let jobs = [];
     try {
       jobs = await loadJobs();
+      if (stopped || scheduledRevision !== revision) return;
       schemaErrorLogged = false;
     } catch (err) {
-      if (isMissingColumnError(err)) {
-        if (!schemaErrorLogged) {
-          schedLogger?.warn?.("載入排程失敗（schema 落後，將退避重試）", {
-            error: err?.message || String(err),
-            backoffMs: SCHEMA_BACKOFF_MS,
-          });
-          schemaErrorLogged = true;
-        }
-        schemaBackoffTimer = setTimeout(() => {
-          schemaBackoffTimer = null;
-          if (!stopped) void scheduleAll();
-        }, SCHEMA_BACKOFF_MS);
-        return;
+      if (stopped || scheduledRevision !== revision) return;
+      const schemaError = err?.code === "42703" || err?.code === "42P01";
+      const backoffMs = schemaError ? SCHEMA_BACKOFF_MS : SCHEDULE_RETRY_MS;
+      if (!schemaError || !schemaErrorLogged) {
+        schedLogger?.warn?.("載入排程失敗，將重試", { error: err?.message || String(err), backoffMs });
       }
-      schedLogger?.warn?.("載入排程失敗", { error: err?.message || String(err) });
+      schemaErrorLogged = schemaError;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!stopped && scheduledRevision === revision) void scheduleAll();
+      }, backoffMs);
       return;
     }
 
@@ -116,30 +109,26 @@ function createFixedScheduler({ logger: schedLogger, loadJobs }) {
     }
 
     for (const job of jobs) {
-      armTimer(job, job.nextAt);
+      armTimer(job, job.nextAt, scheduledRevision);
     }
   };
 
-  const start = () => {
-    stopped = false;
-    void scheduleAll();
-    return {
-      stop: () => {
-        stopped = true;
-        clearAll();
-      },
-      reschedule: () => void scheduleAll(),
-    };
+  void scheduleAll();
+  return {
+    stop: () => {
+      stopped = true;
+      revision += 1;
+      clearAll();
+    },
+    reschedule: () => void scheduleAll(),
   };
-
-  return { start, scheduleNext: scheduleAll };
 }
 
 const externalSyncLogger = logger.createLogger("externalSyncScheduler");
 const recordExportLogger = logger.createLogger("recordExportScheduler");
 
 function startExternalSync() {
-  const scheduler = createFixedScheduler({
+  return createFixedScheduler({
     logger: externalSyncLogger,
     loadJobs: async () => {
       const features = await licenseService.getEffectiveLicensedFeatures();
@@ -160,14 +149,16 @@ function startExternalSync() {
         if (String(row.push_mode ?? "").trim().toLowerCase() === PUSH_MODE_REALTIME) {
           const intervalSeconds = clampPushIntervalSeconds(row.push_interval_seconds);
           const eventType = row.event_type;
+          let hasBacklog = false;
           jobs.push({
             key: `external-sync-rt-${eventType}`,
             nextAt: nextRealtimeRunAt(intervalSeconds),
-            nextAfterRun: () => nextRealtimeRunAt(intervalSeconds),
+            nextAfterRun: () => hasBacklog ? DateTime.now().setZone(ZONE).plus({ seconds: 1 }) : nextRealtimeRunAt(intervalSeconds),
             run: async () => {
               try {
-                await runExternalSyncOnce(eventType);
+                hasBacklog = Boolean((await runExternalSyncOnce(eventType)).hasMore);
               } catch (err) {
+                hasBacklog = false;
                 externalSyncLogger.warn("資料庫對接執行失敗", {
                   eventType,
                   error: err?.message || String(err),
@@ -191,14 +182,17 @@ function startExternalSync() {
       }
 
       for (const [timeHHmm, eventTypes] of byTime.entries()) {
+        let backlog = [];
         jobs.push({
           key: `external-sync-${timeHHmm}`,
           nextAt: computeNextDailyRunAt(timeHHmm),
-          nextAfterRun: () => computeNextDailyRunAt(timeHHmm),
+          nextAfterRun: () => backlog.length ? DateTime.now().setZone(ZONE).plus({ seconds: 1 }) : computeNextDailyRunAt(timeHHmm),
           run: async () => {
-            for (const eventType of eventTypes) {
+            const current = backlog.length ? backlog : eventTypes;
+            backlog = [];
+            for (const eventType of current) {
               try {
-                await runExternalSyncOnce(eventType);
+                if ((await runExternalSyncOnce(eventType)).hasMore) backlog.push(eventType);
               } catch (err) {
                 externalSyncLogger.warn("資料庫對接執行失敗", {
                   eventType,
@@ -214,19 +208,14 @@ function startExternalSync() {
     },
   });
 
-  return scheduler.start();
 }
 
 function startRecordExport() {
-  const scheduler = createFixedScheduler({
+  return createFixedScheduler({
     logger: recordExportLogger,
     loadJobs: async () => {
       const features = await licenseService.getEffectiveLicensedFeatures();
-      const rules = await db.query(
-        `SELECT id, event_type, export_time, schedule_freq, schedule_day, export_interval_seconds
-         FROM active_record_export_rules WHERE enabled = TRUE ORDER BY id ASC`,
-        [],
-      );
+      const rules = await recordExportService.listScheduledRules();
       if (!rules?.length) return [];
 
       const byKey = new Map();
@@ -242,10 +231,16 @@ function startRecordExport() {
               key,
               kind: "interval",
               intervalSeconds,
+              firstDueAt: nextExportIntervalRunAt(intervalSeconds),
               ruleIds: [],
             });
           }
-          byKey.get(key).ruleIds.push(rule.id);
+          const group = byKey.get(key);
+          if (rule.interval_exported_through) {
+            const dueAt = DateTime.fromJSDate(rule.interval_exported_through).setZone(ZONE).plus({ seconds: intervalSeconds });
+            if (dueAt < group.firstDueAt) group.firstDueAt = dueAt;
+          }
+          group.ruleIds.push(rule.id);
           continue;
         }
         const time = String(rule.export_time).slice(0, 5);
@@ -276,7 +271,7 @@ function startRecordExport() {
                 });
         return {
           key: group.key,
-          nextAt: resolveNext(),
+          nextAt: group.firstDueAt ?? resolveNext(),
           nextAfterRun: resolveNext,
           run: async () => {
             for (const ruleId of group.ruleIds) {
@@ -295,7 +290,6 @@ function startRecordExport() {
     },
   });
 
-  return scheduler.start();
 }
 
 module.exports = {

@@ -14,16 +14,16 @@ const router = express.Router();
 const FORM_SCHEMA = {
   sections: [
     {
-      title: "備份排程",
+      title: "平台歸檔（保險）",
       fields: [
         {
           key: "BACKUP_ROOT_DIR",
-          label: "備份目錄",
+          label: "歸檔目錄",
           kind: "text",
         },
         {
           key: "BACKUP_ARCHIVE_AFTER_DAYS",
-          label: "逾此天數寫入備份檔",
+          label: "逾此天數寫入歸檔檔",
           kind: "number",
         },
         {

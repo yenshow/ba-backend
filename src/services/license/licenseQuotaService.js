@@ -5,18 +5,17 @@
  */
 const db = require("../../database/db");
 const { getQuotaContext } = require("./licenseGate");
+const { normalizeFeatureKey } = require("./licenseFeatureKeys");
 const { lockQuotaInTransaction, withQuotaScopes } = require("./licenseQuotaLock");
 const {
   SNAPSHOT_PARTS,
-  normalizeFeatureKey,
   parseJsonish,
   resolveQuotaFeature,
   countEnabledSensorPoints,
   loadUsageSnapshot,
   usedUnitsFor,
   usedRollCallDeviceIds,
-  usedPoolPoints,
-  findBoundPointConflicts,
+  summarizePoolUsage,
   getUsageSummary,
 } = require("./licenseUsage");
 const { MODBUS_POINT_SYSTEM_TYPE_SET } = require("../../constants/licenseQuotaSystems");
@@ -30,37 +29,13 @@ const lockScopeOf = (featureKey) => (isPoolPointFeature(featureKey) ? QUOTA_POOL
 
 const POOL_SNAPSHOT_PARTS = [SNAPSHOT_PARTS.devices, SNAPSHOT_PARTS.systems];
 
-/**
- * 由設備型別／型號推出額度 Feature，並清掉舊版殘留的 `config.quotaFeature`（相容）。
- * 攝影機以型號分類為準，不另存、不覆寫。
- */
-const resolveDeviceQuotaFeature = ({
-  typeCode,
-  categoryCode,
-  modelConfig,
-  deviceConfig,
-} = {}) => {
-  const cfg =
-    deviceConfig && typeof deviceConfig === "object" ? deviceConfig : {};
-  if (Object.prototype.hasOwnProperty.call(cfg, "quotaFeature")) {
-    delete cfg.quotaFeature;
-  }
-  return {
-    featureKey: resolveQuotaFeature({
-      typeCode,
-      categoryCode,
-      modelConfig,
-      deviceConfig: cfg,
-    }),
-  };
-};
-
 const assertFeatureLicensed = async (featureKey) => {
   const ctx = await getQuotaContext();
   ctx.assertLicensed(featureKey);
 };
 
 const assertDeviceWriteQuota = async ({
+  query,
   featureKey,
   deviceConfig,
   modelConfig,
@@ -69,7 +44,7 @@ const assertDeviceWriteQuota = async ({
   const key = normalizeFeatureKey(featureKey);
   if (!key) return;
 
-  const ctx = await getQuotaContext();
+  const ctx = await getQuotaContext(query);
   ctx.assertLicensed(key);
   if (ctx.openAll) return;
 
@@ -77,17 +52,18 @@ const assertDeviceWriteQuota = async ({
 
   if (isPoolPointFeature(key)) {
     if (ctx.poolLimit() == null) return;
-    const snapshot = await loadUsageSnapshot({ parts: POOL_SNAPSHOT_PARTS });
+    const snapshot = await loadUsageSnapshot({ query, parts: POOL_SNAPSHOT_PARTS });
     ctx.assertPoolWithin(
-      usedPoolPoints(snapshot, {
+      summarizePoolUsage(snapshot, {
         excludeDeviceIds,
         extraSensorPoints: countEnabledSensorPoints(deviceConfig, modelConfig),
-      }),
+      }).usedPoints,
     );
     return;
   }
 
-  const snapshot = await loadUsageSnapshot({ parts: [SNAPSHOT_PARTS.devices] });
+  if (ctx.limitOf(key) == null) return;
+  const snapshot = await loadUsageSnapshot({ query, parts: [SNAPSHOT_PARTS.devices] });
   ctx.assertWithin(key, usedUnitsFor(snapshot, key, { excludeDeviceIds }) + 1);
 };
 
@@ -96,20 +72,21 @@ const assertDeviceWriteQuota = async ({
  * featureKey 為空（不佔額度）時直接寫入。
  */
 const runWithDeviceQuota = async (
-  { featureKey, deviceConfig, modelConfig, excludeDeviceId = null } = {},
+  { featureKey, deviceConfig, modelConfig, excludeDeviceId = null, query } = {},
   write,
 ) => {
   const key = normalizeFeatureKey(featureKey);
-  if (!key) return write();
-  return withQuotaScopes(lockScopeOf(key), async () => {
+  if (!key) return write(query ?? db.query.bind(db));
+  return withQuotaScopes(lockScopeOf(key), async (lockedQuery) => {
     await assertDeviceWriteQuota({
+      query: lockedQuery,
       featureKey: key,
       deviceConfig,
       modelConfig,
       excludeDeviceId,
     });
-    return write();
-  });
+    return write(lockedQuery);
+  }, query);
 };
 
 const assertSystemQuotaWithinLimit = async ({
@@ -121,7 +98,7 @@ const assertSystemQuotaWithinLimit = async ({
   const key = normalizeFeatureKey(systemType);
   if (!key) return;
 
-  const ctx = await getQuotaContext();
+  const ctx = await getQuotaContext(query);
   ctx.assertLicensed(key);
   if (ctx.openAll) return;
 
@@ -129,7 +106,12 @@ const assertSystemQuotaWithinLimit = async ({
   const isElevator = key === "elevator";
   if (!isRollCall && !isElevator && !MODBUS_POINT_SYSTEM_TYPE_SET.has(key)) return;
 
-  // 交易內序列化同一額度範圍的「檢查＋寫入」，避免兩筆同時看到同一份剩餘額度
+  const checkExclusivity = !isRollCall && !isElevator &&
+    nextConfig != null && config.license?.pointExclusivity !== false;
+  const hasPoolLimit = ctx.poolLimit() != null;
+  if (isRollCall ? ctx.limitOf(key) == null : !hasPoolLimit && !checkExclusivity) return;
+
+  // 交易內序列化同一額度範圍的「檢查＋寫入」。
   await lockQuotaInTransaction(query, isRollCall ? key : QUOTA_POOL_KEY);
 
   if (isRollCall) {
@@ -144,29 +126,23 @@ const assertSystemQuotaWithinLimit = async ({
   }
 
   // 基礎設施 Modbus 點與電梯樓層 DI 點：併入共用點數池
-  const snapshot = await loadUsageSnapshot({ query, parts: POOL_SNAPSHOT_PARTS });
-
-  if (!isElevator && nextConfig != null && config.license?.pointExclusivity !== false) {
-    const conflicts = findBoundPointConflicts(snapshot, {
-      systemType: key,
-      config: nextConfig,
-      excludeSystemId,
-    });
-    if (conflicts.length > 0) {
-      throw createApiError(
-        C.LICENSE_POINT_ALREADY_BOUND,
-        "點位已被其他系統綁定（一點授權只能用於一處）",
-        { details: { conflicts: conflicts.slice(0, 5), total: conflicts.length } },
-      );
-    }
+  const snapshot = await loadUsageSnapshot({
+    query,
+    parts: hasPoolLimit ? POOL_SNAPSHOT_PARTS : [SNAPSHOT_PARTS.systems],
+  });
+  const { usedPoints, conflicts, conflictCount } = summarizePoolUsage(snapshot, {
+    excludeSystemId,
+    extraSystem: { systemType: key, config: nextConfig },
+    checkExclusivity,
+  });
+  if (conflictCount > 0) {
+    throw createApiError(
+      C.LICENSE_POINT_ALREADY_BOUND,
+      "點位已被其他地點系統綁定",
+      { details: { conflicts, total: conflictCount } },
+    );
   }
-
-  ctx.assertPoolWithin(
-    usedPoolPoints(snapshot, {
-      excludeSystemId,
-      extraSystem: nextConfig != null ? { systemType: key, config: nextConfig } : null,
-    }),
-  );
+  ctx.assertPoolWithin(usedPoints);
 };
 
 /** 型號改分類／參數後，該型號既有設備會改佔哪些額度（不含授權判斷） */
@@ -176,8 +152,8 @@ const resolveReclassImpact = async ({
   existingCategoryCode,
   nextCategoryCode,
   nextModelConfig,
-} = {}) => {
-  const rows = await db.query(
+}, query) => {
+  const rows = await query(
     `SELECT d.id, d.type_code, d.config
      FROM active_devices d
      WHERE d.model_id = ?`,
@@ -211,20 +187,24 @@ const resolveReclassImpact = async ({
   return { affected, excludeDeviceIds };
 };
 
-const assertModelQuotaReclass = async (args = {}, impact = null) => {
-  const { affected, excludeDeviceIds } = impact || (await resolveReclassImpact(args));
+const assertModelQuotaReclass = async ({ affected, excludeDeviceIds }, query) => {
   if (affected.length === 0) return;
-
-  const ctx = await getQuotaContext();
+  const ctx = await getQuotaContext(query);
   if (ctx.openAll) return;
 
-  const hasPool = affected.some(([key]) => isPoolPointFeature(key));
+  for (const [key] of affected) ctx.assertLicensed(key);
+  const limited = affected.filter(([key]) =>
+    (isPoolPointFeature(key) ? ctx.poolLimit() : ctx.limitOf(key)) != null,
+  );
+  if (limited.length === 0) return;
+
+  const hasPool = limited.some(([key]) => isPoolPointFeature(key));
   const snapshot = await loadUsageSnapshot({
+    query,
     parts: hasPool ? POOL_SNAPSHOT_PARTS : [SNAPSHOT_PARTS.devices],
   });
   let poolExtra = 0;
-  for (const [key, extra] of affected) {
-    ctx.assertLicensed(key);
+  for (const [key, extra] of limited) {
     if (isPoolPointFeature(key)) {
       poolExtra += extra;
       continue;
@@ -233,22 +213,25 @@ const assertModelQuotaReclass = async (args = {}, impact = null) => {
   }
   if (hasPool) {
     ctx.assertPoolWithin(
-      usedPoolPoints(snapshot, { excludeDeviceIds, extraSensorPoints: poolExtra }),
+      summarizePoolUsage(snapshot, { excludeDeviceIds, extraSensorPoints: poolExtra }).usedPoints,
     );
   }
 };
 
 /** 型號更新：在受影響額度範圍的鎖內「檢查＋寫入」 */
-const runWithModelQuotaReclass = async (args, write) => {
-  const impact = await resolveReclassImpact(args);
-  if (impact.affected.length === 0) return write();
-  return withQuotaScopes(
-    impact.affected.map(([key]) => lockScopeOf(key)),
-    async () => {
-      await assertModelQuotaReclass(args, impact);
-      return write();
-    },
-  );
+const runWithModelQuotaReclass = async (args, write, transactionQuery) => {
+  // 型號的目的額度範圍在查詢現有設備前即可決定。
+  const featureKey = args.typeCode === "controller" ? "elevator" : resolveQuotaFeature({
+    typeCode: args.typeCode,
+    categoryCode: args.nextCategoryCode === undefined ? args.existingCategoryCode : args.nextCategoryCode,
+    modelConfig: parseJsonish(args.nextModelConfig),
+  });
+  if (!featureKey) return write(transactionQuery);
+  return withQuotaScopes(lockScopeOf(featureKey), async (query) => {
+    const impact = await resolveReclassImpact(args, query);
+    await assertModelQuotaReclass(impact, query);
+    return write(query);
+  }, transactionQuery);
 };
 
 const assertCameraStreamLicensed = async (device) => {
@@ -271,13 +254,11 @@ const assertCameraStreamLicensed = async (device) => {
 };
 
 module.exports = {
-  resolveDeviceQuotaFeature,
   getUsageSummary,
   assertFeatureLicensed,
   assertDeviceWriteQuota,
   runWithDeviceQuota,
   assertSystemQuotaWithinLimit,
-  assertModelQuotaReclass,
   runWithModelQuotaReclass,
   assertCameraStreamLicensed,
 };

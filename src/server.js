@@ -309,14 +309,7 @@ async function startServer() {
         error: error?.message || String(error),
       });
     }
-    try {
-      await require("./services/license/licenseStore").purgeLegacyKeys();
-    } catch (error) {
-      serverLogger.warn("清除舊版授權設定失敗（略過）", {
-        error: error?.message || String(error),
-      });
-    }
-    await licenseRuntimeService.reconcileBackgroundServices({ reason: "boot" });
+    await licenseRuntimeService.reconcileBackgroundServices({ reason: "boot" }).catch(() => {});
 
     const httpServer = http.createServer(app);
     websocketService.initializeWebSocket(httpServer);

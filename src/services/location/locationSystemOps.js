@@ -686,10 +686,6 @@ function buildSystemConfig(systemType, config) {
   }
 }
 
-/** 地點 system_type → Feature Gate（委派 licenseQuotaService.assertFeatureLicensed） */
-async function assertSystemLicensed(systemType) {
-  await licenseQuotaService.assertFeatureLicensed(systemType);
-}
 
 async function validateIntercomConfig(query, systemConfig, { excludeSystemId = null } = {}) {
   const indoorDeviceId = Number(systemConfig?.indoor_device_id);
@@ -886,7 +882,6 @@ async function createSystem(query, locationId, system, options = {}) {
   );
   await assertIoModuleAddresses(query, systemType, systemConfig);
 
-  await assertSystemLicensed(systemType);
   await licenseQuotaService.assertSystemQuotaWithinLimit({
     query,
     systemType,
@@ -1040,7 +1035,6 @@ async function updateSystem(query, systemId, system, options = {}) {
   }
   await assertIoModuleAddresses(query, targetSystemType, systemConfig);
 
-  await assertSystemLicensed(targetSystemType);
   await licenseQuotaService.assertSystemQuotaWithinLimit({
     query,
     systemType: targetSystemType,
@@ -1497,7 +1491,6 @@ module.exports = {
   peopleCountingRowConfigToMergeInput,
   shallowMergePeopleCountingConfig,
   buildSystemConfig,
-  assertSystemLicensed,
   createSystem,
   updateSystem,
   createLocationWithSystems,

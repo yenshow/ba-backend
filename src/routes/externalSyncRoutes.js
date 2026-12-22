@@ -5,6 +5,7 @@ const { validateRequired } = require("../middleware/validation");
 const C = require("../utils/apiErrorCodes");
 const { throwApiError } = require("../utils/apiErrors");
 const externalSyncService = require("../services/externalIntegration/externalSyncService");
+const { previewLateAccessDay } = require("../services/externalIntegration/externalAccessSync");
 const {
   getAdapter,
   isValidEventType,
@@ -75,6 +76,20 @@ router.put(
   }),
 );
 
+router.get(
+  "/configs/:eventType/runs",
+  asyncHandler(async (req, res) => {
+    res.sendSuccess(await externalSyncService.getDeliveryHistory(req.params.eventType));
+  }),
+);
+
+router.get(
+  "/configs/access_control/late-review",
+  asyncHandler(async (req, res) => {
+    res.sendSuccess(await previewLateAccessDay(getAdapter("access_control"), req.query.day));
+  }),
+);
+
 router.delete(
   "/configs/:eventType",
   asyncHandler(async (req, res) => {
@@ -92,7 +107,7 @@ router.delete(
 
 router.post(
   "/test-connection",
-  validateRequired("dbType", "host", "port", "database", "username", "password"),
+  validateRequired("dbType", "host", "port", "database", "username"),
   asyncHandler(async (req, res) => {
     const dbType = String(req.body?.dbType ?? "").trim().toLowerCase();
     const host = String(req.body?.host ?? "").trim();
@@ -100,19 +115,29 @@ router.post(
     const database = String(req.body?.database ?? "").trim();
     const username = String(req.body?.username ?? "").trim();
     const password = String(req.body?.password ?? "");
+    const targetTable = String(req.body?.targetTable ?? "").trim();
+    const columns = req.body?.columns;
+    if (targetTable && (!Array.isArray(columns) || !columns.length ||
+      (dbType === "sqlserver" && columns.length >= 2000) ||
+      columns.some((column) => typeof column !== "string" || !column.trim()))) {
+      throwApiError(C.EXTERNAL_SYNC_VALIDATION_FAILED, "請先填寫需檢查的目標欄位", { statusCode: 400 });
+    }
     if (!Number.isFinite(port) || port < 1 || port > 65535) {
       throwApiError(C.VALIDATION_CUSTOM, "Port 必須為 1–65535", { statusCode: 400 });
     }
 
-    await externalSyncService.testExternalDbConnection({
+    const result = await externalSyncService.testExternalDbConnection({
       dbType,
       host,
       port: Math.trunc(port),
       database,
       username,
       password,
+      eventType: req.body?.eventType,
+      targetTable,
+      columns: targetTable ? columns.map((column) => column.trim()) : [],
     });
-    res.sendSuccess({ ok: true });
+    res.sendSuccess({ ok: true, ...result });
   }),
 );
 

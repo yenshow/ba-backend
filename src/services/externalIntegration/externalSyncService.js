@@ -7,12 +7,15 @@ const { throwApiError } = require("../../utils/apiErrors");
 const { encryptSecret, decryptSecret } = require("../../utils/secretCrypto");
 const { getAdapter, requireEventType, listEventTypes } = require("./eventTypeRegistry");
 const { normalizeOptionsGrain } = require("./eventAdapters");
+const { loadAccessDelivery } = require("./externalAccessSync");
 const replaceFieldMappings = require("./replaceFieldMappings");
 const {
-  getPendingDelivery, withDeliveryLock, withConfigChange, completeDelivery,
+  getPendingDelivery, getDeliveryHistory, withDeliveryLock, withConfigChange, completeDelivery, failDelivery,
 } = require("./externalSyncDelivery");
 const syncLogger = require("../../utils/logger").createLogger("externalSync");
 const EXTERNAL_QUERY_TIMEOUT_MS = 20_000;
+const SOURCE_BATCH_LIMIT = 5000;
+const MAX_BATCHES_PER_TICK = 20;
 const {
   PUSH_MODE_FIXED,
   PUSH_MODE_REALTIME,
@@ -102,8 +105,8 @@ function resolvePushSchedule(payload) {
 }
 
 function validateMappings(adapter, mappings) {
-  if (!mappings || typeof mappings !== "object" || Array.isArray(mappings)) {
-    throwApiError(C.VALIDATION_CUSTOM, "mappings 必須為物件", { statusCode: 400 });
+  if (!mappings || typeof mappings !== "object" || Array.isArray(mappings) || !Object.keys(mappings).length) {
+    throwApiError(C.VALIDATION_CUSTOM, "請至少設定一個欄位映射", { statusCode: 400 });
   }
 
   for (const field of adapter.catalog) {
@@ -203,59 +206,155 @@ async function closeExternalDb(conn) {
   else if (conn.type === "sqlserver") await conn.client.close().catch(() => {});
 }
 
-function buildInsertStatement(dbType, tableName, columns, rowCount) {
-  if (dbType === "postgres") {
-    const cols = columns.map((c) => `"${c.replaceAll("\"", "\"\"")}"`).join(", ");
-    const values = [];
-    let idx = 1;
-    for (let r = 0; r < rowCount; r += 1) {
-      values.push(`(${columns.map(() => `$${idx++}`).join(", ")})`);
+function targetParts(value, dbType) {
+  const input = String(value ?? "").trim();
+  const pattern = /\s*("(?:[^"]|"")+"|`(?:[^`]|``)+`|\[(?:[^\]]|\]\])+\]|[\p{L}_][\p{L}\p{N}_$#]*)\s*(\.|$)/gyu;
+  const parts = [];
+  let match;
+  while ((match = pattern.exec(input))) {
+    const name = match[1];
+    if (name[0] === '"') parts.push(name.slice(1, -1).replaceAll('""', '"'));
+    else if (name[0] === "`") parts.push(name.slice(1, -1).replaceAll("``", "`"));
+    else if (name[0] === "[") parts.push(name.slice(1, -1).replaceAll("]]", "]"));
+    else parts.push(dbType === "postgres" ? name.replace(/[A-Z]/g, (ch) => ch.toLowerCase()) : name);
+    if (!match[2] && pattern.lastIndex === input.length && parts.length <= (dbType === "sqlserver" ? 3 : 2)) {
+      return parts;
     }
-    return { sql: `INSERT INTO ${tableName} (${cols}) VALUES ${values.join(", ")}` };
   }
-  if (dbType === "mysql") {
-    const cols = columns.map((c) => `\`${c.replaceAll("`", "``")}\``).join(", ");
-    const values = [];
-    for (let r = 0; r < rowCount; r += 1) {
-      values.push(`(${columns.map(() => "?").join(", ")})`);
-    }
-    return { sql: `INSERT INTO ${tableName} (${cols}) VALUES ${values.join(", ")}` };
+  throwApiError(C.VALIDATION_CUSTOM, "第三方資料庫表格名稱格式不正確", { statusCode: 400 });
+}
+
+function quoteIdentifier(dbType, name) {
+  if (dbType === "mysql") return "`" + name.replaceAll("`", "``") + "`";
+  if (dbType === "sqlserver") return "[" + name.replaceAll("]", "]]") + "]";
+  return '"' + name.replaceAll('"', '""') + '"';
+}
+
+function targetIdentifier(dbType, tableName) {
+  return targetParts(tableName, dbType).map((part) => quoteIdentifier(dbType, part)).join(".");
+}
+
+function buildInsertSql(dbType, tableName, columns, rowCount) {
+  const target = targetIdentifier(dbType, tableName);
+  const names = columns.map((name) => quoteIdentifier(dbType, name)).join(", ");
+  const values = Array.from({ length: rowCount }, (_, row) => {
+    const parameters = columns.map((_, column) => {
+      const index = row * columns.length + column;
+      if (dbType === "postgres") return `$${index + 1}`;
+      if (dbType === "sqlserver") return `@p${index + 1}`;
+      return "?";
+    });
+    return `(${parameters.join(", ")})`;
+  });
+  return `INSERT INTO ${target} (${names}) VALUES ${values.join(", ")}`;
+}
+
+async function queryTarget(conn, sql, values = [], transaction) {
+  if (conn.type === "postgres") await conn.client.query(sql, values);
+  else if (conn.type === "mysql") {
+    await conn.client.query({ sql, timeout: EXTERNAL_QUERY_TIMEOUT_MS }, values);
   }
-  if (dbType === "sqlserver") {
-    const cols = columns.map((c) => `[${c.replaceAll("]", "]]")}]`).join(", ");
-    const values = [];
-    let idx = 1;
-    for (let r = 0; r < rowCount; r += 1) {
-      values.push(`(${columns.map(() => `@p${idx++}`).join(", ")})`);
-    }
-    return { sql: `INSERT INTO ${tableName} (${cols}) VALUES ${values.join(", ")}` };
+  else {
+    const request = transaction ? transaction.request() : conn.client.request();
+    values.forEach((value, index) => request.input(`p${index + 1}`, value));
+    await request.query(sql);
   }
-  throw new Error(`不支援的 dbType: ${dbType}`);
+}
+
+function writeBatchSize(dbType, columnCount) {
+  const parameterBudget = dbType === "sqlserver" ? 2000 : 60000;
+  return Math.min(dbType === "sqlserver" ? 1000 : SOURCE_BATCH_LIMIT, Math.floor(parameterBudget / columnCount));
+}
+
+async function checkMySqlTransactionalTarget(conn, tableName) {
+  const parts = targetParts(tableName, "mysql");
+  const [rows] = await conn.client.query(
+    `SELECT e.TRANSACTIONS AS supported FROM information_schema.TABLES t
+     JOIN information_schema.ENGINES e ON e.ENGINE = t.ENGINE
+     WHERE t.TABLE_SCHEMA = COALESCE(?, DATABASE()) AND t.TABLE_NAME = ?`,
+    [parts.length === 2 ? parts[0] : null, parts.at(-1)],
+  );
+  if (rows[0]?.supported !== "YES") throw new Error("MySQL 目標表須支援交易才可分批寫入");
 }
 
 async function insertRows(conn, tableName, columns, rows) {
-  if (!rows.length) return;
-  const stmt = buildInsertStatement(conn.type, tableName, columns, rows.length);
-  const flat = rows.flat();
-  if (conn.type === "postgres") await conn.client.query(stmt.sql, flat);
-  else if (conn.type === "mysql") {
-    await conn.client.query({ sql: stmt.sql, timeout: EXTERNAL_QUERY_TIMEOUT_MS }, flat);
+  const batchSize = writeBatchSize(conn.type, columns.length);
+  if (batchSize < 1) throw new Error("映射欄位數超出資料庫參數上限");
+  const sqlServer = conn.type === "sqlserver";
+  const transaction = sqlServer && rows.length > batchSize ? new mssql.Transaction(conn.client) : null;
+  const insertChunk = (chunk) => queryTarget(conn, buildInsertSql(conn.type, tableName, columns, chunk.length), chunk.flat(), transaction);
+  if (rows.length <= batchSize) return insertChunk(rows);
+  if (conn.type === "postgres") await conn.client.query("BEGIN");
+  else if (sqlServer) await transaction.begin();
+  else await conn.client.beginTransaction();
+  let committing = false;
+  try {
+    for (let start = 0; start < rows.length; start += batchSize) {
+      await insertChunk(rows.slice(start, start + batchSize));
+    }
+    committing = true;
+    if (conn.type === "postgres") await conn.client.query("COMMIT");
+    else if (sqlServer) await transaction.commit();
+    else await conn.client.commit();
+  } catch (error) {
+    try {
+      if (conn.type === "postgres") await conn.client.query("ROLLBACK");
+      else if (sqlServer) await transaction.rollback();
+      else await conn.client.rollback();
+      if (!committing) error.deliveryRolledBack = true;
+    } catch {
+      // Preserve the pending delivery when rollback could not be confirmed.
+    }
+    throw error;
   }
-  else {
-    const request = conn.client.request();
-    flat.forEach((v, i) => request.input(`p${i + 1}`, v));
-    await request.query(stmt.sql);
+}
+
+async function preflightTarget(conn, tableName, columns) {
+  if (new Set(columns).size !== columns.length) throw new Error("第三方欄位映射重複");
+  if (conn.type === "sqlserver") {
+    const request = conn.client.request().input("target", targetIdentifier(conn.type, tableName));
+    const values = columns.map((column, index) => {
+      request.input(`c${index}`, column);
+      return `(@c${index})`;
+    });
+    const { recordset } = await request.query(`SELECT column_name,
+      COLUMNPROPERTY(OBJECT_ID(@target), column_name, 'ColumnID') AS column_id,
+      HAS_PERMS_BY_NAME(@target, 'OBJECT', 'INSERT') AS can_insert
+      FROM (VALUES ${values.join(", ")}) AS mapped(column_name)`);
+    if (recordset[0]?.can_insert !== 1) throw new Error("目標表不存在或沒有 INSERT 權限");
+    const missing = recordset.filter((row) => row.column_id == null).map((row) => row.column_name);
+    if (missing.length) throw new Error(`目標表缺少欄位 ${missing.join("、")}`);
+    if (new Set(recordset.map(({ column_id }) => column_id)).size !== columns.length) {
+      throw new Error("第三方欄位映射重複");
+    }
+  } else {
+    await queryTarget(conn, `EXPLAIN ${buildInsertSql(conn.type, tableName, columns, 1)}`, columns.map(() => null));
   }
 }
 
 async function testExternalDbConnection(opts) {
-  const conn = await connectExternalDb(opts);
+  const access = { ...opts };
+  if (!access.password && access.eventType) {
+    const [saved] = await db.query(
+      `SELECT password_enc FROM active_external_sync_configs WHERE event_type = ?
+       AND db_type = ? AND host = ? AND port = ? AND database_name = ? AND username = ?`,
+      [requireEventType(access.eventType), access.dbType, access.host, access.port, access.database, access.username],
+    );
+    if (saved) access.password = decryptSecret(saved.password_enc);
+  }
+  if (!access.password) throwApiError(C.VALIDATION_CUSTOM, "請輸入資料庫密碼", { statusCode: 400 });
+  const conn = await connectExternalDb(access);
   try {
-    if (conn.type === "postgres") await conn.client.query("SELECT 1");
-    else if (conn.type === "mysql") {
-      await conn.client.query({ sql: "SELECT 1", timeout: EXTERNAL_QUERY_TIMEOUT_MS });
+    if (opts.targetTable && opts.columns?.length) {
+      try {
+        await preflightTarget(conn, opts.targetTable, opts.columns);
+      } catch (error) {
+        throwApiError(C.EXTERNAL_SYNC_VALIDATION_FAILED, `目標表檢查失敗。${error.message}`, { statusCode: 400 });
+      }
+      return { targetChecked: true };
     }
-    else await conn.client.request().query("SELECT 1");
+    await queryTarget(conn, "SELECT 1");
+    return { targetChecked: false };
   } finally {
     await closeExternalDb(conn);
   }
@@ -345,6 +444,7 @@ async function upsertConfig(payload) {
   const databaseName = requireNonEmpty(payload.database, "資料庫名稱");
   const username = requireNonEmpty(payload.username, "使用者名稱");
   const targetTable = requireNonEmpty(payload.targetTable, "第三方資料庫表格名稱");
+  targetParts(targetTable, dbType);
   validateMappings(adapter, payload.mappings);
 
   const optionsJson = normalizeOptionsGrain(
@@ -382,6 +482,12 @@ async function upsertConfig(payload) {
             username = EXCLUDED.username,
             password_enc = EXCLUDED.password_enc,
             target_table = EXCLUDED.target_table,
+            access_finalized_day = CASE
+              WHEN EXCLUDED.event_type = 'access_control' AND EXCLUDED.options_json->>'grain' = 'daily_first_last'
+                AND COALESCE(external_sync_configs.options_json->>'grain', external_sync_configs.options_json->>'punchMode') IS DISTINCT FROM 'daily_first_last'
+              THEN GREATEST(external_sync_configs.access_finalized_day,
+                (external_sync_configs.cursor_ts AT TIME ZONE 'Asia/Taipei')::date)
+              ELSE external_sync_configs.access_finalized_day END,
             options_json = EXCLUDED.options_json,
             updated_at = CURRENT_TIMESTAMP
         RETURNING id
@@ -419,7 +525,7 @@ async function upsertConfig(payload) {
 async function loadConfigWithMappings(eventType, query) {
   const { rows: cfgRows } = await query(
     `SELECT *, cursor_ts::text AS cursor_ts_text
-     FROM active_external_sync_configs WHERE event_type = $1 LIMIT 1`,
+     FROM external_sync_configs WHERE event_type = $1 AND archived_at IS NULL LIMIT 1`,
     [eventType],
   );
   const cfg = cfgRows?.[0] ?? null;
@@ -438,12 +544,47 @@ async function loadConfigWithMappings(eventType, query) {
 
 function runExternalSyncOnce(eventType = "access_control") {
   const type = requireEventType(eventType);
-  return withDeliveryLock(type, (query) => runDelivery(type, query), () => ({
+  return withDeliveryLock(type, async (query) => {
+    let rowCount = 0;
+    for (let batch = 1; ; batch += 1) {
+      const result = await runDelivery(type, query);
+      if (!result.ok) return result;
+      rowCount += result.rowCount;
+      if (!result.hasMore || batch === MAX_BATCHES_PER_TICK) {
+        return { ...result, rowCount, skippedEmpty: rowCount === 0 };
+      }
+    }
+  }, () => ({
     skipped: true, eventType: type,
   }));
 }
 
 const reportedPendingRuns = new Map();
+
+async function readDeliveryBatch(query, cfg, adapter) {
+  const options = parseOptionsJson(cfg.options_json);
+  if (cfg.event_type === "access_control") {
+    return loadAccessDelivery(query, cfg, adapter, {
+      daily: normalizeOptionsGrain(adapter, options).grain === "daily_first_last",
+      limit: SOURCE_BATCH_LIMIT,
+    });
+  }
+  const { events, cursorEvent } = await adapter.fetchForSync({
+    cursorTsText: cfg.cursor_ts_text,
+    cursorEventId: cfg.cursor_event_id,
+    cursorSourceKind: cfg.cursor_source_kind,
+    limit: SOURCE_BATCH_LIMIT,
+    options,
+  });
+  const last = cursorEvent ?? events.at(-1);
+  const id = String(last?.id ?? "");
+  const cursor = last?.timestamp != null && last?.id != null ? {
+    timestamp: last.timestamp,
+    id: /^[1-9]\d*$/.test(id) ? id : null,
+    sourceKind: last.sourceKind ?? null,
+  } : null;
+  return { events, cursor, hasMore: events.length === SOURCE_BATCH_LIMIT };
+}
 
 async function runDelivery(eventType, query) {
   const pending = await getPendingDelivery(eventType, query);
@@ -465,18 +606,10 @@ async function runDelivery(eventType, query) {
   );
 
   let conn = null;
+  let writingTo = null;
   try {
-    const options = parseOptionsJson(cfg.options_json);
-    const {
-      events: rawEvents,
-      cursorEvent: adapterCursorEvent,
-    } = await adapter.fetchForSync({
-      cursorTsText: cfg.cursor_ts_text,
-      cursorEventId: cfg.cursor_event_id,
-      cursorSourceKind: cfg.cursor_source_kind,
-      limit: 5000,
-      options,
-    });
+    if (!mappings.length) throw new Error("請至少設定一個欄位映射");
+    const { events: rawEvents, cursor, progress, hasMore } = await readDeliveryBatch(query, cfg, adapter);
     const events =
       adapter.eventType === "access_control"
         ? rawEvents.filter((e) => e.employeeId)
@@ -487,21 +620,10 @@ async function runDelivery(eventType, query) {
       mappings.map((m) => adapter.mapValue(evt, m.fieldKey, m)),
     );
 
-    // 考勤彙整可能保留末日，下次從 adapter 指定的位置續讀。
-    const cursorSource = adapterCursorEvent ?? rawEvents.at(-1);
-    let cursor = null;
-    if (cursorSource?.timestamp != null && cursorSource?.id != null) {
-      const cursorId = String(cursorSource.id);
-      cursor = {
-        timestamp: cursorSource.timestamp,
-        id: /^[1-9]\d*$/.test(cursorId) ? cursorId : null,
-        sourceKind: cursorSource.sourceKind ?? null,
-      };
-    }
     if (dataRows.length === 0) {
       // 無紀錄：不連外庫、不寫入目標表；若有讀到來源列仍推進游標。
-      await completeDelivery(query, logId, 0, cursor);
-      return { ok: true, skippedEmpty: true, eventType, rowCount: 0 };
+      await completeDelivery(query, logId, 0, cursor, progress);
+      return { ok: true, skippedEmpty: true, eventType, rowCount: 0, hasMore };
     }
     if (!cursor) throw new Error("外庫對接批次缺少游標");
     const target = {
@@ -513,6 +635,9 @@ async function runDelivery(eventType, query) {
     conn = await connectExternalDb({
       ...target, username: cfg.username, password: decryptSecret(cfg.password_enc),
     });
+    if (conn.type === "mysql" && dataRows.length > writeBatchSize(conn.type, columns.length)) {
+      await checkMySqlTransactionalTarget(conn, cfg.target_table);
+    }
     await query(
       "UPDATE external_sync_run_logs SET pending_delivery = $2::jsonb, row_count = $3 WHERE id = $1",
       [logId, {
@@ -520,19 +645,17 @@ async function runDelivery(eventType, query) {
         fromCursor: {
           timestamp: cfg.cursor_ts_text, id: cfg.cursor_event_id, sourceKind: cfg.cursor_source_kind,
         },
-        cursor,
+        cursor, progress,
       }, dataRows.length],
     );
+    writingTo = conn.type;
     await insertRows(conn, cfg.target_table, columns, dataRows);
-    await completeDelivery(query, logId, dataRows.length, cursor);
-    return { ok: true, eventType, rowCount: dataRows.length };
+    writingTo = null;
+    await completeDelivery(query, logId, dataRows.length, cursor, progress);
+    return { ok: true, eventType, rowCount: dataRows.length, hasMore };
   } catch (err) {
     try {
-      await query(
-        `UPDATE external_sync_run_logs SET finished_at = CURRENT_TIMESTAMP, error_message = $2
-         WHERE id = $1 AND success = FALSE`,
-        [logId, err?.message || String(err)],
-      );
+      await failDelivery(query, logId, err, writingTo);
     } catch (logError) {
       syncLogger.error("外庫對接失敗紀錄寫入失敗", { eventType, runId: logId, error: logError.message });
     }
@@ -559,7 +682,7 @@ async function resolvePendingDelivery(eventType, runId, outcome) {
     const pending = await getPendingDelivery(type, query);
     if (pending?.id !== runId) throw new Error("批次 ID 與目前待確認的批次不符");
     if (outcome === "delivered") {
-      await completeDelivery(query, runId, pending.row_count, pending.pending_delivery.cursor);
+      await completeDelivery(query, runId, pending.row_count, pending.pending_delivery.cursor, pending.pending_delivery.progress);
     } else {
       await query(
         `UPDATE external_sync_run_logs
@@ -579,6 +702,7 @@ module.exports = {
   deleteConfig,
   runExternalSyncOnce,
   getPendingDelivery: (eventType) => getPendingDelivery(requireEventType(eventType)),
+  getDeliveryHistory: (eventType) => getDeliveryHistory(requireEventType(eventType)),
   resolvePendingDelivery,
   testExternalDbConnection,
   listEventTypes,

@@ -4,6 +4,7 @@
  * 契約：docs/30-contracts/license-authorization.md §2.2、§3
  */
 const licenseService = require("./licenseService");
+const { normalizeFeatureKey } = require("./licenseFeatureKeys");
 const {
   QUOTA_POOL_KEY,
   resolveLimit,
@@ -12,12 +13,6 @@ const {
 const C = require("../../utils/apiErrorCodes");
 const { createApiError } = require("../../utils/apiErrors");
 
-const normalizeFeatureKey = (v) => {
-  if (typeof v !== "string") return null;
-  const s = v.trim();
-  return s ? s : null;
-};
-
 /**
  * 取得目前授權的檢查脈絡。
  * @returns {Promise<{
@@ -25,12 +20,13 @@ const normalizeFeatureKey = (v) => {
  *   isLicensed: (featureKey: string) => boolean,
  *   assertLicensed: (featureKey: string) => void,
  *   assertWithin: (featureKey: string, used: number) => void,
+ *   limitOf: (featureKey: string) => number|null,
  *   poolLimit: () => number|null,
  *   assertPoolWithin: (used: number) => void,
  * }>}
  */
-const getQuotaContext = async () => {
-  const license = await licenseService.getLicenseState();
+const getQuotaContext = async (query) => {
+  const license = await licenseService.getLicenseState({ query });
   const openAll = license?.activationMethod === "open_all";
   const features = Array.isArray(license?.features) ? license.features : [];
 
@@ -52,10 +48,12 @@ const getQuotaContext = async () => {
     }
   };
 
+  const limitOf = (featureKey) => resolveLimit(license?.quotas, featureKey);
+
   /** 台數上限檢查；上限 null＝不限，未設額度時依目錄預設（多媒體為 0，其餘不限） */
   const assertWithin = (featureKey, used) => {
     if (openAll) return;
-    const max = resolveLimit(license?.quotas, featureKey);
+    const max = limitOf(featureKey);
     if (max == null || used <= max) return;
     throw createApiError(C.LICENSE_QUOTA_EXCEEDED, "已達到授權配額上限", {
       statusCode: 403,
@@ -82,6 +80,7 @@ const getQuotaContext = async () => {
     isLicensed,
     assertLicensed,
     assertWithin,
+    limitOf,
     poolLimit,
     assertPoolWithin,
   };

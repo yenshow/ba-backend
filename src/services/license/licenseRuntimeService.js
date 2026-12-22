@@ -64,9 +64,8 @@ const reconcileElevatorSdk = async (features) => {
       await sdkArmingService.start();
       elevatorArmed = true;
     } catch (error) {
-      logger.warn("梯控 SDK 佈防啟動失敗", {
-        error: error?.message || String(error),
-      });
+      logger.warn("梯控 SDK 佈防啟動失敗", { error: error?.message || String(error) });
+      return { armed: false, failed: true };
     }
   }
 
@@ -88,17 +87,15 @@ const reconcileIntercomSdk = async (features) => {
       await videoIntercomArmingService.start();
       intercomArmed = true;
     } catch (error) {
-      logger.warn("對講主機佈防啟動失敗", {
-        error: error?.message || String(error),
-      });
+      logger.warn("對講主機佈防啟動失敗", { error: error?.message || String(error) });
+      return { armed: false, failed: true };
     }
   } else {
     try {
       await videoIntercomArmingService.reconcile();
     } catch (error) {
-      logger.warn("對講主機佈防刷新失敗", {
-        error: error?.message || String(error),
-      });
+      logger.warn("對講主機佈防刷新失敗", { error: error?.message || String(error) });
+      return { armed: intercomArmed, failed: true };
     }
   }
 
@@ -171,12 +168,8 @@ const reconcileExternalIntegrationSchedulers = () => {
   return { armed: true };
 };
 
-const reconcileBackgroundServices = async ({
-  reason = "unknown",
-  licensedFeatures,
-} = {}) => {
-  const features =
-    licensedFeatures ?? (await licenseService.getEffectiveLicensedFeatures());
+const applyBackgroundServices = async (reason) => {
+  const features = await licenseService.getEffectiveLicensedFeatures();
   setCachedEffectiveFeatures(features);
 
   const desiredTasks = getLicensedMonitoringTasks(features);
@@ -201,12 +194,11 @@ const reconcileBackgroundServices = async ({
   else stopRollCallScheduler();
 
   const lightingOn = licenseService.hasLicensedFeature(features, "lighting");
-  if (lightingOn) lightingSchedule.start();
-  else void lightingSchedule.stop();
-
   const hvacOn = licenseService.hasLicensedFeature(features, "hvac");
-  if (hvacOn) hvacSchedule.start();
-  else void hvacSchedule.stop();
+  await Promise.all([
+    lightingOn ? lightingSchedule.start() : lightingSchedule.stop(),
+    hvacOn ? hvacSchedule.start() : hvacSchedule.stop(),
+  ]);
 
   const isapi = await isapiSubscribeHub.reconcile({ licensedFeatures: features });
   const elevator = await reconcileElevatorSdk(features);
@@ -215,6 +207,7 @@ const reconcileBackgroundServices = async ({
   try {
     soyal = await soyalPollerService.reconcile({ licensedFeatures: features });
   } catch (error) {
+    soyal.failed = true;
     logger.warn("701 TCP-Link 輪詢 reconcile 失敗", {
       error: error?.message || String(error),
     });
@@ -225,6 +218,7 @@ const reconcileBackgroundServices = async ({
       licensedFeatures: features,
     });
   } catch (error) {
+    soyalEvents.failed = true;
     logger.warn("701 LOG_BYPASS listener reconcile 失敗", {
       error: error?.message || String(error),
     });
@@ -234,6 +228,10 @@ const reconcileBackgroundServices = async ({
   const isapiTimeSync = reconcileIsapiTimeSync(features);
   const isup = reconcileIsupListen(features);
   reconcileExternalIntegrationSchedulers();
+
+  if ([elevator, intercom, soyal, soyalEvents].some((result) => result.failed)) {
+    throw new Error("部分授權背景服務套用失敗");
+  }
 
   logger.info("背景服務 reconcile 完成", {
     reason,
@@ -279,7 +277,49 @@ const reconcileBackgroundServices = async ({
   };
 };
 
+const RECONCILE_RETRY_MS = 5_000;
+let reconcileChain = Promise.resolve();
+let requestedRevision = 0;
+let runtimeSync = "pending";
+let retryTimer = null;
+let shuttingDown = false;
+
+const getRuntimeSync = () => runtimeSync;
+
+const reconcileBackgroundServices = ({ reason = "unknown" } = {}) => {
+  if (shuttingDown) return Promise.resolve();
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  const revision = ++requestedRevision;
+  runtimeSync = "pending";
+  const run = reconcileChain.then(async () => {
+    if (shuttingDown || revision !== requestedRevision) return;
+    try {
+      await applyBackgroundServices(reason);
+      if (revision === requestedRevision) runtimeSync = "applied";
+    } catch (error) {
+      logger.warn("授權背景服務套用失敗", { reason, error: error?.message || String(error) });
+      if (!shuttingDown && revision === requestedRevision) {
+        retryTimer = setTimeout(() => requestBackgroundReconcile("license_retry"), RECONCILE_RETRY_MS);
+        retryTimer.unref?.();
+      }
+      throw error;
+    }
+  });
+  reconcileChain = run.catch(() => {});
+  return run;
+};
+
+const requestBackgroundReconcile = (reason) => {
+  // 工作佇列已記錄失敗與重試，呼叫端只提交最新的期望狀態。
+  void reconcileBackgroundServices({ reason }).catch(() => {});
+};
+
 const stopLicensedBackgroundServices = async () => {
+  shuttingDown = true;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  await reconcileChain;
   await Promise.all([
     lightingSchedule.stop(),
     hvacSchedule.stop(),
@@ -353,6 +393,8 @@ const refreshIsapiTimeSyncIfLicensed = async () => {
 };
 
 module.exports = {
+  getRuntimeSync,
+  requestBackgroundReconcile,
   reconcileBackgroundServices,
   stopLicensedBackgroundServices,
   reconcileElevatorArmingAfterLocationChange,

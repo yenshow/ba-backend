@@ -401,6 +401,24 @@ async function ensureExternalIntegrationTables(pool) {
     CREATE INDEX IF NOT EXISTS idx_record_export_run_logs_success
     ON record_export_run_logs(success, started_at DESC);
   `);
+  await ensureRecordExportRunTracking(pool);
+}
+
+async function ensureRecordExportRunTracking(pool) {
+  await pool.query(`
+    ALTER TABLE record_export_rules
+      ADD COLUMN IF NOT EXISTS interval_started_at TIMESTAMPTZ;
+    ALTER TABLE record_export_run_logs
+      ADD COLUMN IF NOT EXISTS run_kind TEXT CHECK (run_kind IN ('interval', 'fixed', 'backfill')),
+      ADD COLUMN IF NOT EXISTS window_start TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS window_end TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS output_path TEXT,
+      ADD COLUMN IF NOT EXISTS staged_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_record_export_run_logs_output_path
+      ON record_export_run_logs(output_path) WHERE output_path IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_record_export_run_logs_interval_end
+      ON record_export_run_logs(rule_id, window_end DESC) WHERE run_kind = 'interval' AND success;
+  `);
 }
 
 async function ensureOperationalEventsTable(pool) {
@@ -1735,6 +1753,7 @@ module.exports = {
   ensureAlertSourceEnumValues,
   ensureEnergyTables,
   ensureExternalIntegrationTables,
+  ensureRecordExportRunTracking,
   ensureOperationalEventsTable,
   migrateLegacyNvrTypeCodeToCamera,
   ensureVideoIntercomTypeCode,

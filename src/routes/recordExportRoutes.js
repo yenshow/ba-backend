@@ -51,6 +51,31 @@ router.get(
   }),
 );
 
+router.get(
+  "/rules/:id/runs",
+  validateIntegers("id"),
+  asyncHandler(async (req, res) => {
+    res.sendSuccess(await recordExportService.listRuleRuns(Number(req.params.id)));
+  }),
+);
+
+router.post(
+  "/rules/:id/backfill",
+  validateIntegers("id"),
+  validateRequired("start", "end"),
+  asyncHandler(async (req, res) => {
+    res.sendSuccess(await recordExportService.backfillRule(Number(req.params.id), req.body));
+  }),
+);
+
+router.post(
+  "/rules/:id/runs/:runId/retry",
+  validateIntegers("id", "runId"),
+  asyncHandler(async (req, res) => {
+    res.sendSuccess(await recordExportService.runRecordExportRule(Number(req.params.id), { retryId: req.params.runId }));
+  }),
+);
+
 router.post(
   "/rules",
   validateRequired(
